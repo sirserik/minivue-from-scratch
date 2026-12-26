@@ -59,7 +59,7 @@ Requires `pandoc` 3.x and `xelatex` (TeX Live).
 ## Running the code
 
 ```bash
-npm test          # 104 tests on node:test
+npm test          # 320 tests on node:test
 npm run serve     # live playground at http://localhost:5173/playground/
 npm run e2e       # headless-Chrome e2e for the Kanban capstone
 ```

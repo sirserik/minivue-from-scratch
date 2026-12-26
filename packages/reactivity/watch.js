@@ -10,9 +10,9 @@
 //    - an array of those → watch([a, b], ([an, bn], [ao, bo]) => ...)
 // ============================================================================
 
-import { ReactiveEffect } from './effect.js'
+import { ReactiveEffect, getCurrentScope, untracked } from './effect.js'
 import { isRef } from './ref.js'
-import { isReactive, isObject, hasChanged } from './reactive.js'
+import { isReactive, isObject, hasChanged, SKIP } from './reactive.js'
 
 // ---------------------------------------------------------------------------
 //  A tiny job queue for the default flush: 'pre' mode. Watch callbacks don't
@@ -27,6 +27,11 @@ import { isReactive, isObject, hasChanged } from './reactive.js'
 const queue = new Set()
 let isFlushPending = false
 
+// A watcher that changes its own source on every run would keep the flush going
+// forever and freeze the page. After this many runs in one flush we give up and
+// say so (Vue uses the same number).
+const RECURSION_LIMIT = 100
+
 function queueWatchJob(job) {
   queue.add(job) // a Set — queuing the same job twice is a no-op
   if (!isFlushPending) {
@@ -35,17 +40,46 @@ function queueWatchJob(job) {
   }
 }
 
-function flushWatchJobs() {
-  try {
-    // A job may queue jobs (even itself) while we flush: a Set iterator sees
-    // entries added during iteration, so they run in this same flush.
-    for (const job of queue) {
-      queue.delete(job) // remove BEFORE running, so the job can re-queue itself
-      job()
+/**
+ * Run every queued watcher now. Called from our own microtask and also by the
+ * component scheduler right before rendering: 'pre' means "before the DOM
+ * update", whichever of the two microtasks happened to be scheduled first.
+ */
+export function flushWatchJobs() {
+  const runs = new Map() // job → how many times it ran in this flush
+  // A job may queue jobs (even itself) while we flush: a Set iterator sees
+  // entries added during iteration, so they run in this same flush.
+  for (const job of queue) {
+    queue.delete(job) // remove BEFORE running, so the job can re-queue itself
+    const count = (runs.get(job) || 0) + 1
+    if (count > RECURSION_LIMIT) {
+      console.warn('[minivue] A watcher keeps changing its own source — stopped after 100 runs.')
+      continue
     }
-  } finally {
-    queue.clear()
-    isFlushPending = false
+    runs.set(job, count)
+    // Each job in its own try/catch: one throwing watcher must not cancel the
+    // others waiting in the queue.
+    try {
+      job()
+    } catch (err) {
+      job.onError(err)
+    }
+  }
+  isFlushPending = false
+}
+
+/** Are there watchers waiting for their flush? nextTick() waits for them too. */
+export function hasPendingWatchJobs() {
+  return queue.size > 0
+}
+
+// Errors go to the scope the watcher was created in (for a component that is
+// the onErrorCaptured → app.config.errorHandler chain), otherwise to console.
+function createErrorReporter() {
+  const scope = getCurrentScope()
+  return (err) => {
+    if (scope && scope.onError) scope.onError(err)
+    else console.error('[minivue] Unhandled error in a watcher:', err)
   }
 }
 
@@ -137,10 +171,20 @@ export function watch(source, callback, options = {}) {
     if (!changed) return // e.g. the getter re-ran but produced the same value
 
     runCleanup()
-    callback(newValue, oldValue, onCleanup)
+    // Remember the new value BEFORE the callback: with flush: 'sync' a callback
+    // that writes to the source re-enters this job, and the inner call must
+    // already see the value we are reporting right now as the old one.
+    const previous = oldValue
     oldValue = newValue
-    if (once) stop()
+    try {
+      // untracked: the callback is a reaction, not a source — whatever it reads
+      // must not become a dependency of an effect that happens to be running.
+      untracked(() => callback(newValue, previous, onCleanup))
+    } finally {
+      if (once) stop()
+    }
   }
+  job.onError = createErrorReporter()
 
   // 3. flush decides WHEN the job runs: 'sync' — right inside the mutation,
   //    'pre' (default) — batched in a microtask via the queue above.
@@ -196,6 +240,7 @@ export function watchEffect(fn, options = {}) {
     runCleanup()
     effect.run()
   }
+  job.onError = createErrorReporter()
 
   const scheduler = options.flush === 'sync' ? job : () => queueWatchJob(job)
   const effect = new ReactiveEffect(() => fn(onCleanup), scheduler)
@@ -209,8 +254,10 @@ export function watchEffect(fn, options = {}) {
 // the reactive Proxy and trigger track, so the effect subscribes to every
 // level. Refs are unwrapped, Map/Set entries are visited through their
 // (instrumented) iteration. seen guards against looping on self-references.
+// markRaw'd objects and anything that is not plain data (DOM nodes, for one) are
+// skipped: nothing inside them is reactive, and walking them can be very long.
 function traverse(value, seen = new Set()) {
-  if (!isObject(value) || seen.has(value)) return value
+  if (!isObject(value) || value[SKIP] || seen.has(value)) return value
   seen.add(value)
 
   if (isRef(value)) {
@@ -221,7 +268,7 @@ function traverse(value, seen = new Set()) {
     value.forEach((v) => traverse(v, seen))
   } else if (value instanceof Set) {
     value.forEach((v) => traverse(v, seen))
-  } else {
+  } else if (Object.prototype.toString.call(value) === '[object Object]') {
     for (const key in value) traverse(value[key], seen)
   }
   return value

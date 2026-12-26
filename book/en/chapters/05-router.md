@@ -58,11 +58,11 @@ function compileRoute(record) {
         return '/([^/]+)'           // and match "any segment without a slash"
       }
       score++
-      return '/' + escapeRegExp(segment) // static segment, regex chars escaped
+      return '/' + escapeRegExp(encodeNonAscii(segment)) // static segment
     })
     .join('')
   const regex = new RegExp('^' + (pattern || '/') + '/?$') // '/?$' tolerates a trailing slash
-  return { ...record, regex, keys, score }
+  return markRaw({ ...record, regex, keys, score })
 }
 ```
 
@@ -72,6 +72,16 @@ every record and keeps the *most specific* match — the `score` is what stops
 `/user/:id` from shadowing `/user/new` just because it was declared first. For the
 winner, `params` are collected from the capture groups using the saved names. If
 nothing matches, an empty route is returned, and `<RouterView>` shows nothing.
+
+Two small things in `compileRoute` come from real bugs. `markRaw` (see chapter 9) keeps the
+route record from becoming reactive: it ends up in `currentRoute`, and without the mark the
+component definition inside it would come back wrapped in a Proxy. And `encodeNonAscii` is
+for addresses outside the Latin alphabet. The browser stores `/café` encoded, as
+`/caf%C3%A9`, and after a page reload a route written with the plain letter didn't match.
+We bring both the route and the address to the same form.
+
+`push` also understands incomplete addresses: `'?page=2'` or `'#top'` change only the tail,
+the path stays the same.
 
 ## The reactive current route
 
@@ -179,7 +189,10 @@ the route, and on navigation `<RouterView>` re-renders itself.
 
 `<RouterLink>` renders an ordinary `<a>`, but it intercepts the click: it cancels
 the browser's default navigation (`preventDefault`) and calls `router.push` — so
-the URL changes without a reload. It also compares its target with the current
+the URL changes without a reload. It only takes over a plain left click. Ctrl/Cmd+click,
+the middle button and `target="_blank"` mean "open in a new tab," and that's the browser's
+job (`isPlainClick`). For the same reason the `href` must be real: in hash mode it's
+`#/about`, built by `history.createHref`. The link also compares its target with the current
 route and puts vue-router's classes on the `<a>`: `router-link-exact-active` when
 the paths match exactly, `router-link-active` when the current path lives "under"
 the link (`/user` is active while you're on `/user/42`).
@@ -216,10 +229,14 @@ router and route are reached with the `useRouter()` and `useRoute()` hooks.
 The real Vue Router does far more: nested routes (several `<RouterView>` deep),
 named routes and views, lazy-loaded components, per-route guards (`beforeEnter`)
 and `afterEach` hooks, the `next()`-callback guard style, repeated query keys
-collected into arrays, scroll behavior, meta fields, and transition animations. We
+collected into arrays, scroll behavior, meta fields, and transition animations.
+Cancelling the Back button is simpler here too: we restore the address with `replace`,
+which overwrites the history entry the user landed on, while vue-router travels back
+through the history. We
 took the skeleton — history, a matcher with parameters and specificity, a reactive
 route with `query` and `hash`, `RouterView`/`RouterLink` with active classes, and
-`beforeEach` guards (sync and async, with a capped redirect chain) — which is
+`beforeEach` guards (sync and async, with a capped redirect chain; `beforeEach`
+returns a function that removes the guard) — which is
 enough to understand the principle and build a working multi-page application.
 
 ## Check yourself

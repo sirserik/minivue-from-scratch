@@ -7,7 +7,7 @@
 //  exactly to apply each of them to the DOM.
 // ============================================================================
 
-import { normalizeClass, normalizeStyle, camelToKebab } from '../shared.js'
+import { normalizeClass, normalizeStyle, camelToKebab, attrToString } from '../shared.js'
 
 /**
  * Apply a single prop to a real DOM element, dispatching by prop kind
@@ -20,12 +20,15 @@ import { normalizeClass, normalizeStyle, camelToKebab } from '../shared.js'
 export function patchProp(el, key, prevValue, nextValue) {
   if (key === 'class') {
     // class may arrive as a string, array, or object — coerce to a string.
-    el.className = normalizeClass(nextValue)
+    // (SVG elements have a read-only className, for them only the attribute works.)
+    const text = normalizeClass(nextValue)
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg') el.setAttribute('class', text)
+    else el.className = text
   } else if (key === 'style') {
     patchStyle(el, prevValue, nextValue)
   } else if (isEventKey(key)) {
     // onClick, onInput, etc. — these are event handlers.
-    patchEvent(el, key, prevValue, nextValue)
+    patchEvent(el, key, nextValue)
   } else {
     patchAttr(el, key, nextValue)
   }
@@ -58,13 +61,29 @@ function parseEventKey(key) {
   return { name: name.toLowerCase(), options }
 }
 
-function patchEvent(el, key, prevValue, nextValue) {
+// An inline handler (@click="n++") is a NEW function on every render. Swapping
+// listeners each time is slow, and with .once it is simply wrong: a fresh
+// listener would fire again after the first click. So the browser gets one
+// permanent function, the invoker, and an update only changes what it calls.
+function patchEvent(el, key, nextValue) {
+  const invokers = el._invokers || (el._invokers = {})
+  const existing = invokers[key]
+  if (nextValue && existing) {
+    existing.value = nextValue
+    return
+  }
   const { name, options } = parseEventKey(key)
-  // Remove the old handler if there was one, then attach the new one.
-  // `capture` must be passed on removal too — the browser treats the same
-  // handler with and without capture as two different listeners.
-  if (prevValue) el.removeEventListener(name, prevValue, options)
-  if (nextValue) el.addEventListener(name, nextValue, options)
+  if (nextValue) {
+    const invoker = (event) => invoker.value(event)
+    invoker.value = nextValue
+    invokers[key] = invoker
+    el.addEventListener(name, invoker, options)
+  } else if (existing) {
+    // `capture` must be passed on removal too — the browser treats the same
+    // handler with and without capture as two different listeners.
+    el.removeEventListener(name, existing, options)
+    delete invokers[key]
+  }
 }
 
 function patchStyle(el, prev, next) {
@@ -72,7 +91,16 @@ function patchStyle(el, prev, next) {
   const prevObj = normalizeStyle(prev)
   // Set/update the new style properties (kebab-case via setProperty).
   for (const name in nextObj) {
-    el.style.setProperty(camelToKebab(name), nextObj[name])
+    // setProperty silently ignores "red !important": the priority is a separate
+    // argument there.
+    const raw = nextObj[name]
+    const value = raw == null || raw === false ? '' : String(raw) // '' clears it
+    const important = /\s*!important\s*$/.test(value)
+    el.style.setProperty(
+      camelToKebab(name),
+      value.replace(/\s*!important\s*$/, ''),
+      important ? 'important' : '',
+    )
   }
   // Remove the ones that existed before but are now gone.
   for (const name in prevObj) {
@@ -88,10 +116,7 @@ function patchAttr(el, key, nextValue) {
     el[key] = key === 'checked' ? !!nextValue : nextValue == null ? '' : nextValue
     return
   }
-  if (nextValue == null || nextValue === false) {
-    // null / undefined / false — the attribute must be removed.
-    el.removeAttribute(key)
-  } else {
-    el.setAttribute(key, nextValue === true ? '' : nextValue)
-  }
+  const text = attrToString(key, nextValue)
+  if (text === null) el.removeAttribute(key)
+  else el.setAttribute(key, text)
 }

@@ -24,7 +24,14 @@ const MIME = {
 
 const server = http.createServer((req, res) => {
   // Strip the query string and guard against escaping the project folder.
-  let urlPath = decodeURIComponent(req.url.split('?')[0])
+  let urlPath
+  try {
+    urlPath = decodeURIComponent(req.url.split('?')[0])
+  } catch {
+    // A malformed address ('/100%') must not bring the whole server down.
+    res.writeHead(400)
+    return res.end('Bad request')
+  }
   if (urlPath === '/') urlPath = '/playground/index.html'
   const filePath = path.join(ROOT, path.normalize(urlPath))
   if (!filePath.startsWith(ROOT)) {

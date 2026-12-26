@@ -13,6 +13,7 @@ export {
   trigger,
   pauseTracking,
   resetTracking,
+  untracked,
   ITERATE_KEY,
   EffectScope,
   effectScope,
@@ -32,4 +33,4 @@ export {
 } from './reactive.js'
 export { ref, isRef, unref, toRef, toRefs, proxyRefs, shallowRef, triggerRef } from './ref.js'
 export { computed } from './computed.js'
-export { watch, watchEffect } from './watch.js'
+export { watch, watchEffect, flushWatchJobs, hasPendingWatchJobs } from './watch.js'

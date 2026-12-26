@@ -252,10 +252,90 @@ bundler.
 ## optional chaining and `!!`
 
 `a?.b` reads `a.b`, but if `a` is `null` or `undefined`, it calmly returns
-`undefined` instead of throwing. `!!x` turns any value into an honest `true`/`false`
+`undefined` instead of throwing. `!!x` turns any value into `true` or `false`
 (two "nots": the first inverts, the second flips it back). When you see `return
 !!(value && value.__isRef)`, it just means "return true if value has the `__isRef`
 flag."
 
-This glossary is enough to read any line of our framework. Don't memorize it all —
-keep this chapter handy and come back as needed. Now, on to the heart of Vue.
+Its neighbour is `a ?? b`: "take `a`, but if it's `null` or `undefined`, take `b`."
+
+## Template strings
+
+A string in backticks may contain `${...}` insertions, with any expression inside:
+
+```js
+const name = 'Anna'
+`Hello, ${name}!`        // 'Hello, Anna!'
+`2 + 2 = ${2 + 2}`       // '2 + 2 = 4'
+```
+
+The whole compiler rests on them: it glues the code of a future function out of such
+strings.
+
+## Regular expressions
+
+A regular expression is a text pattern written between two slashes. `test` answers
+whether a string fits the pattern, `match` pulls pieces out of it, `replace` swaps
+whatever fits:
+
+```js
+/^on[A-Z]/.test('onClick')         // true: starts with "on" and a capital letter
+/^on[A-Z]/.test('once')            // false
+'/user/42'.match(/^\/user\/([^/]+)$/)[1]   // '42' — what the parentheses caught
+```
+
+A handful of signs is enough. `^` and `$` are the start and end of the string, `[A-Z]`
+is one character from a set, `[^/]` is any character except a slash, `+` is "one or
+more," `?` is "may be missing," `|` is "or." Parentheses remember the piece they
+matched. That's how the router takes `42` out of a URL and how the renderer tells an
+event from an attribute.
+
+## Errors: try, catch, finally
+
+An error (`throw`) interrupts the work and flies up the chain of calls until somebody
+catches it. Risky code goes into `try`, the catching into `catch`:
+
+```js
+try {
+  callback()               // someone else's function, may throw
+} catch (err) {
+  console.error(err)       // we get here only if it did
+} finally {
+  restoreState()           // runs in either case
+}
+```
+
+`finally` matters a lot to us: whatever happens to someone else's function, our own
+bookkeeping must go back to where it was.
+
+## Promise, async/await and microtasks
+
+A **Promise** stands for a value that will arrive later. The server hasn't answered yet,
+but the object representing the answer already exists. `then` takes a function that will
+receive the result, `catch` one that will receive the error. Inside a function marked
+`async` you can write `await` and wait for the value as if the code were ordinary:
+
+```js
+load().then((data) => console.log(data))
+
+async function show() {
+  const data = await load()   // this function pauses, the rest of the program doesn't
+  console.log(data)
+}
+```
+
+A function passed to `then` never runs right away. It becomes a **microtask**: its turn
+comes once all the current code has finished, but before the browser repaints the page.
+
+```js
+Promise.resolve().then(() => console.log('second'))
+console.log('first')
+// first
+// second
+```
+
+Remember this order. Screen updates are built on it: you can change ten values in a row,
+and the microtask will redraw once.
+
+That's the end of the glossary. Don't memorize it all — keep this chapter handy and come
+back as needed. Now, on to the heart of Vue.

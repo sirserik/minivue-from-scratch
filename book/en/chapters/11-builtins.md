@@ -91,7 +91,7 @@ storage without touching the instance — and fires `onDeactivated`:
 if (vnode.__shouldKeepAlive && owner && !owner.__keepAliveTearingDown) {
   move(instance.subTree, keepAliveStorage(), null) // stashed away
   instance.isDeactivated = true
-  invokeHooks(instance.da, instance, 'deactivated hook') // onDeactivated
+  invokeKeepAliveHooks(instance, 'da', 'deactivated hook') // onDeactivated
   return
 }
 ```
@@ -107,7 +107,7 @@ function activateComponent(vnode, container, anchor) {
   updateComponent(instance.vnode, vnode)
   vnode.el = instance.subTree.el
   instance.isDeactivated = false
-  invokeHooks(instance.a, instance, 'activated hook') // onActivated
+  invokeKeepAliveHooks(instance, 'a', 'activated hook') // onActivated
 }
 ```
 
@@ -115,6 +115,11 @@ The instance stays alive the whole time, its reactive effect is never stopped �
 is why the state is right where you left it. The "state is preserved across switching"
 test proves it: a counter incremented on tab A stays put after moving to B and back,
 instead of resetting.
+
+`invokeKeepAliveHooks` calls the hooks of the tab itself and of every component inside it: a
+chart deep in a hidden tab has to stop its timer too. `onActivated` also fires on the very
+first appearance. So you can start a timer in `onActivated`, stop it in `onDeactivated`, and
+repeat nothing in `onMounted`.
 
 The `__keepAliveOwner` marker matters at the very end. When the `KeepAlive` itself is
 unmounted for real, `unmountComponent` flags it as tearing down: its children are no
@@ -147,7 +152,7 @@ loader and holds state `ref`s; when the promise resolves, a `ref` flips — and 
 wrapper re-renders with the real component:
 
 ```js
-setup() {
+setup(props, { attrs, slots }) {
   const instance = getCurrentInstance()
   const loaded = ref(false)
   const error = ref(null)
@@ -161,7 +166,9 @@ setup() {
     })
 
   return () => {
-    if (loaded.value && resolvedComponent) return h(resolvedComponent)
+    if (loaded.value && resolvedComponent) {
+      return h(resolvedComponent, { ...attrs }, { ...slots })
+    }
     if (error.value) {
       return options.errorComponent ? h(options.errorComponent) : h('span', 'Loading failed')
     }
@@ -175,6 +182,8 @@ noting: `load()` caches a single in-flight promise, so ten async components in a
 trigger one fetch, not ten (a failed load clears the slot to allow a retry); and the
 `isUnmounted` checks keep a wrapper that was removed before the chunk arrived from
 flipping state and mounting the late component into a container that's already gone.
+The wrapper passes props and slots to the real component itself, and `inheritAttrs: false`
+keeps them from settling on the "Loading…" placeholder.
 The tests cover both outcomes: a successful load and an error (in which case
 `errorComponent` is shown).
 

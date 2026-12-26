@@ -13,14 +13,14 @@
 // ============================================================================
 
 import { trackEffects, triggerEffects, activeEffect } from './effect.js'
-import { reactive, isObject, hasChanged, toRaw } from './reactive.js'
+import { reactive, isObject, isReactive, hasChanged, toRaw } from './reactive.js'
 
 class RefImpl {
   constructor(value) {
     // If an object was put inside the ref, wrap it in reactive so its nested
     // properties are reactive too. Primitives are stored as-is.
     this._value = convert(value)
-    this._rawValue = value // raw value kept for comparison on write
+    this._rawValue = toRaw(value) // raw value kept for comparison on write
     // This ref's own set of effects (the equivalent of a dep from targetMap,
     // but a ref keeps it directly on itself — it has only one "property", value).
     this.dep = new Set()
@@ -181,6 +181,10 @@ export function toRefs(object) {
  * @returns {Proxy} A proxy that transparently unwraps its ref properties.
  */
 export function proxyRefs(objectWithRefs) {
+  // A reactive object already unwraps the refs inside it. A second proxy on top
+  // would only do harm: the set trap in reactive.js would see a stranger as the
+  // receiver and, by its prototype-chain guard, never trigger.
+  if (isReactive(objectWithRefs)) return objectWithRefs
   return new Proxy(objectWithRefs, {
     get(target, key, receiver) {
       // Read the property and, if it is a ref, unwrap it to its value.

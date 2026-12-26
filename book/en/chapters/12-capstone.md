@@ -15,13 +15,15 @@ Three utility methods on the store that you reach for constantly in real work.
 handy for straight replacements, a function for computing from the current state:
 
 ```js
-store.$patch({ count: 5, name: 'y' })      // merge an object
+store.$patch({ count: 5, user: { name: 'Al' } }) // merge an object
 store.$patch((s) => { s.count++; s.done = true }) // mutate with a function
 ```
 
 The implementation picks the target of the change: for an options store it's the
 reactive state `pinia.state[id]`, for a setup store it's the store itself (a write
-through `proxyRefs` lands in the `.value` of the right ref). One change, one path.
+through `proxyRefs` lands in the `.value` of the right ref). The object is merged deeply
+(`mergeState`): in the example above only `name` changes in `user`, its other fields
+survive. Arrays are replaced as a whole, like in Pinia.
 
 **`$subscribe`** runs a callback on any state change. It's a deep `watch` on top of our
 reactivity, and it batches like Pinia: any number of synchronous mutations (say, one
@@ -124,7 +126,7 @@ Thanks for going the whole way. You didn't learn Vue — you wrote it.
 ## Check yourself
 
 ```bash
-npm test        # all 247 tests across twelve layers
+npm test        # all tests of the twelve layers, more than three hundred
 npm run serve   # http://localhost:5173/playground/12-capstone.html
 ```
 

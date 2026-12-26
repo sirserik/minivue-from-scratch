@@ -76,7 +76,10 @@ export class ReactiveEffect {
 
   run() {
     if (!this.active) return this.fn()
+    if (effectStack.includes(this)) return  // already running somewhere up the stack
     cleanup(this)                 // forget old dependencies
+    trackStack.push(shouldTrack)
+    shouldTrack = true            // a run always collects dependencies
     try {
       effectStack.push(this)
       activeEffect = this         // "I'm listening now"
@@ -84,6 +87,7 @@ export class ReactiveEffect {
     } finally {
       effectStack.pop()
       activeEffect = effectStack[effectStack.length - 1]
+      resetTracking()             // put shouldTrack back as it was
     }
   }
 }
@@ -96,7 +100,11 @@ finishes, we pop ourselves off the stack and restore whoever was active before u
 The `try/finally` wrapper guarantees the active effect is restored even if an error
 happens inside.
 
-The two extra lines in the constructor belong to `EffectScope` — a "basket" in the
+The `effectStack.includes(this)` check stops two effects from bickering. The first writes
+what the second reads, the second answers by writing what the first reads — without the
+check they'd keep waking each other until the call stack overflows.
+
+`onStop` and `recordEffectScope` in the constructor belong to `EffectScope` — a "basket" in the
 same file that collects every effect created while it's active (`recordEffectScope`),
 so a whole group can be stopped with one `scope.stop()`. The component layer will use
 it later: a component gathers its render effect and watchers into a scope and
@@ -152,6 +160,12 @@ which we'll need for cleanup, covered below. The `shouldTrack` flag is a global 
 switch (`pauseTracking`/`resetTracking` in the same file): array mutators like
 `push()` read the array as a side effect of writing, and without the pause an effect
 that pushes would subscribe to its own reads.
+
+The pause has a flip side that caught us out. `push()` pauses tracking and writes the
+element, and that write wakes effects right there, inside the pause. The awakened effect
+ran `cleanup`, read its data — and subscribed to nothing. A list on screen updated after
+the first `push` and froze for good after the second. So `run` switches `shouldTrack`
+back on for the duration of its work, then restores it.
 
 The reverse operation is `trigger`:
 
@@ -331,7 +345,7 @@ getter and a setter.
 class RefImpl {
   constructor(value) {
     this._value = convert(value)   // an object inside a ref is made reactive too
-    this._rawValue = value
+    this._rawValue = toRaw(value)  // new values are compared with this
     this.dep = new Set()           // its own set of effects (a ref has one "property")
     this.__isRef = true
   }
@@ -459,8 +473,9 @@ let oldValue
 const job = () => {
   const newValue = effect.run()
   // … skip if nothing actually changed …
-  callback(newValue, oldValue, onCleanup)
-  oldValue = newValue
+  const previous = oldValue
+  oldValue = newValue            // remembered BEFORE the callback runs
+  untracked(() => callback(newValue, previous, onCleanup))
 }
 // 'sync' fires right inside the mutation; the default ('pre') batches the job
 // into a microtask queue — three synchronous writes mean one callback call.
@@ -468,6 +483,20 @@ const scheduler = flush === 'sync' ? job : () => queueWatchJob(job)
 const effect = new ReactiveEffect(getter, scheduler)
 oldValue = effect.run()          // first run: collect dependencies, remember the start
 ```
+
+The order of lines inside `job` matters. With `flush: 'sync'`, a callback that writes to
+its own source starts `job` once more, from the inside. The nested call must treat the
+value we're reporting right now as the old one, otherwise it gets the one before that.
+
+`untracked(fn)` runs a function as if there were no effect around it: `activeEffect` is
+empty for the duration of the call. A callback is a reaction to a change, and whatever it
+reads along the way must not become somebody's dependency. Components will use `untracked`
+too: `setup`, lifecycle hooks and directives all run inside it.
+
+The queue itself (`flushWatchJobs`) has two safety nets. Every job runs in its own
+`try/catch`, so a throwing callback doesn't cancel the others. And if a watcher keeps
+changing its own source, the queue gives up on it after a hundred runs and prints a
+warning — otherwise the page would simply hang.
 
 For a `reactive` object, to watch it "deeply," a `traverse` walk is used — it
 recursively reads every nested property, thereby subscribing the effect to each level

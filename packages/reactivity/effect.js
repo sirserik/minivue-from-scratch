@@ -43,6 +43,28 @@ export function resetTracking() {
   shouldTrack = last === undefined ? true : last
 }
 
+/**
+ * Run fn as if no effect were active: its reads subscribe nobody, and its writes
+ * may wake ANY effect, including the one we are currently inside of.
+ *
+ * The framework needs this whenever it calls user code from the middle of a
+ * render: a child's setup() runs while the PARENT's render effect is active.
+ * Without untracked() the child's reads would subscribe the parent, and a write
+ * to the parent's state would be swallowed by the "don't wake yourself" guard.
+ * @param {Function} fn - The function to run.
+ * @returns {*} Whatever fn returns.
+ */
+export function untracked(fn) {
+  effectStack.push(undefined)
+  activeEffect = undefined
+  try {
+    return fn()
+  } finally {
+    effectStack.pop()
+    activeEffect = effectStack[effectStack.length - 1]
+  }
+}
+
 // A special key representing "the shape of the object" (its set of keys).
 // Iterating an object (for...in, Object.keys, Map.forEach, size) depends not on
 // one property but on which keys EXIST — so we track this key instead, and
@@ -86,6 +108,11 @@ export class ReactiveEffect {
     // A stopped effect just runs the function without tracking.
     if (!this.active) return this.fn()
 
+    // Already running somewhere up the stack: effect A wrote a value, that woke
+    // effect B, and B wrote something A reads. Re-entering A here would bounce
+    // between the two until the call stack overflows.
+    if (effectStack.includes(this)) return
+
     // Before running, clean up old dependencies. An example of why this matters:
     //   () => text.value = ok.value ? a.value : b.value
     // When ok === true the effect reads a but NOT b. Without cleanup the effect
@@ -93,6 +120,13 @@ export class ReactiveEffect {
     // So before each run we forget everything and collect dependencies afresh —
     // leaving only the ones actually read this time.
     cleanup(this)
+
+    // This run must collect dependencies even if whoever woke us has paused
+    // tracking. arr.push() does exactly that: it pauses, writes, and the write
+    // runs us right inside the pause. Without switching tracking back on we
+    // would come out of cleanup() subscribed to nothing — and never run again.
+    trackStack.push(shouldTrack)
+    shouldTrack = true
 
     try {
       effectStack.push(this)
@@ -102,6 +136,7 @@ export class ReactiveEffect {
       // Whatever happens, restore the previous active effect.
       effectStack.pop()
       activeEffect = effectStack[effectStack.length - 1]
+      resetTracking()
     }
   }
 
@@ -127,6 +162,9 @@ export class EffectScope {
   constructor() {
     this.effects = []
     this.active = true
+    // Where errors thrown by this scope's watchers go. The component layer
+    // points it at its own error chain; null means "just console.error".
+    this.onError = null
   }
 
   // Run fn with this scope "collecting": every ReactiveEffect created inside

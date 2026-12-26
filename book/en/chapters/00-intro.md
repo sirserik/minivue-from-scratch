@@ -60,8 +60,8 @@ Each layer is, at the same time:
 - a **demo in `playground/`** you can open in the browser and poke at by hand.
 
 I recommend keeping the code and the chapter side by side: read the explanation, then
-open the file and find those exact lines. The code in the book and the code in the
-repository are literally the same lines.
+open the file and find those exact lines. The book shows the code from the repository,
+only shortened in places: an ellipsis `…` marks what was left out.
 
 ## Who this is for
 

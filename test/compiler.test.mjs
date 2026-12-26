@@ -28,11 +28,11 @@ function mount(component, props) {
 
 // --- code generation --------------------------------------------------------
 test('codegen: element with text', () => {
-  assert.equal(compileToString('<div>hello</div>'), 'h("div", null, ["hello"])')
+  assert.equal(compileToString('<div>hello</div>'), '_h("div", null, ["hello"])')
 })
 
 test('codegen: interpolation', () => {
-  assert.equal(compileToString('<p>{{ msg }}</p>'), 'h("p", null, [_s(msg)])')
+  assert.equal(compileToString('<p>{{ msg }}</p>'), '_h("p", null, [_s(msg)])')
 })
 
 test('codegen: static attribute, :bind and @on', () => {

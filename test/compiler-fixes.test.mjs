@@ -293,5 +293,5 @@ test('L3: key is extracted onto the vnode and stripped from props', () => {
 // --- L4: v-model.number.trim together ---------------------------------------------
 test('L4: .trim and .number both apply (trim first, then Number)', () => {
   const code = compileToString('<input v-model.number.trim="n">')
-  assert.ok(code.includes('Number($event.target.value.trim())'), code)
+  assert.ok(code.includes('_n($event.target.value.trim())'), code)
 })

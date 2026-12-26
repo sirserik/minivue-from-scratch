@@ -20,16 +20,22 @@
 //  a reactive effect re-renders the component when things change.
 // ============================================================================
 
-import { reactive, proxyRefs, ReactiveEffect, effectScope } from '../reactivity/index.js'
-import { normalizeVNode, isVNode } from './vnode.js'
+import {
+  shallowReactive,
+  proxyRefs,
+  ReactiveEffect,
+  effectScope,
+  untracked,
+} from '../reactivity/index.js'
+import { normalizeVNode, isVNode, cloneVNode } from './vnode.js'
 import { queueJob, invalidateJob } from './scheduler.js'
 // Circular import (apiLifecycle.js imports getCurrentInstance back from us) —
 // harmless: both sides only export hoisted functions and call each other at
 // runtime, never during module evaluation. See the note in apiLifecycle.js.
-import { invokeHooks } from './apiLifecycle.js'
+import { invokeHooks, invokeBeforeRenderHooks } from './apiLifecycle.js'
 import { BUILTIN_COMPONENTS } from './builtins.js'
 import { callWithErrorHandling, handleError } from './errorHandling.js'
-import { normalizeClass } from '../shared.js'
+import { normalizeClass, camelToKebab, camelize, mergeHandlers } from '../shared.js'
 
 /**
  * defineComponent — an identity function. In real Vue it exists purely for
@@ -72,6 +78,14 @@ export function registerRuntimeCompiler(fn) {
 
 let uid = 0
 
+// Look a name up in a registry. A component registered as MyButton may be written
+// in a template as <my-button>, a directive clickOutside as v-click-outside.
+function findByName(registry, name) {
+  if (!registry) return undefined
+  const camel = camelize(name)
+  return registry[name] || registry[camel] || registry[camel[0].toUpperCase() + camel.slice(1)]
+}
+
 // resolveComponent — look up a component by name among the registered ones
 // (app.component('RouterView', ...)). Needed by the compiler: a <RouterView> tag
 // in a template becomes _c('RouterView'). We search in the context of the
@@ -79,14 +93,18 @@ let uid = 0
 // (a plain tag).
 export function resolveComponent(name) {
   // Built-ins (Teleport, KeepAlive) are always available, no registration needed.
-  if (BUILTIN_COMPONENTS[name]) return BUILTIN_COMPONENTS[name]
+  const builtin = findByName(BUILTIN_COMPONENTS, name)
+  if (builtin) return builtin
   const instance = currentRenderingInstance
   if (instance) {
     // Local first (the component's components option), then global.
-    const local = instance.type.components
-    if (local && local[name]) return local[name]
-    const global = instance.appContext.components
-    if (global[name]) return global[name]
+    const found =
+      findByName(instance.type.components, name) ||
+      findByName(instance.appContext.components, name)
+    if (found) return found
+    // <my-tag> may be a native custom element, but <MyTag> is surely a component
+    // somebody forgot to register.
+    if (/^[A-Z]/.test(name)) console.warn(`[minivue] Failed to resolve component: ${name}`)
   }
   return name
 }
@@ -96,10 +114,11 @@ export function resolveComponent(name) {
 export function resolveDirective(name) {
   const instance = currentRenderingInstance
   if (instance) {
-    const local = instance.type.directives
-    if (local && local[name]) return local[name]
-    const global = instance.appContext.directives
-    if (global && global[name]) return global[name]
+    const found =
+      findByName(instance.type.directives, name) ||
+      findByName(instance.appContext.directives, name)
+    if (found) return found
+    console.warn(`[minivue] Failed to resolve directive: v-${name}`)
   }
   return null
 }
@@ -111,7 +130,7 @@ export function resolveDirective(name) {
 //  process and how to unmount a component.
 // ---------------------------------------------------------------------------
 export function createComponentSystem(internals) {
-  const { patch, unmount, hydrateNode, move, options } = internals
+  const { patch, unmount, hydrateNode, move, getFirstHostNode, options } = internals
 
   // A lazy off-DOM "storage" where deactivated KeepAlive components hide:
   // their DOM lives there, untouched, until they're shown again.
@@ -143,7 +162,19 @@ export function createComponentSystem(internals) {
     updateComponent(instance.vnode, vnode)
     vnode.el = instance.subTree.el
     instance.isDeactivated = false
-    invokeHooks(instance.a, instance, 'activated hook') // onActivated
+    invokeKeepAliveHooks(instance, 'a', 'activated hook') // onActivated
+  }
+
+  // onActivated/onDeactivated concern not only the cached component itself but
+  // everything inside it: a chart deep in a hidden tab has to stop its timer too.
+  function invokeKeepAliveHooks(instance, name, type) {
+    const visit = (vnode) => {
+      if (!isVNode(vnode)) return
+      if (vnode.component) invokeKeepAliveHooks(vnode.component, name, type)
+      else if (Array.isArray(vnode.children)) vnode.children.forEach(visit)
+    }
+    visit(instance.subTree) // children first, like onMounted
+    invokeHooks(instance[name], instance, type)
   }
 
   function mountComponent(vnode, container, anchor) {
@@ -202,7 +233,7 @@ export function createComponentSystem(internals) {
       currentRenderingInstance = instance
       try {
         if (!instance.isMounted) {
-          invokeHooks(instance.bm, instance, 'beforeMount hook') // onBeforeMount
+          invokeBeforeRenderHooks(instance.bm, instance, 'beforeMount hook') // onBeforeMount
           const subTree = (instance.subTree = renderComponentRoot(instance))
           if (hydrationNode) {
             // Hydration: "adopt" existing DOM instead of creating new nodes.
@@ -223,11 +254,14 @@ export function createComponentSystem(internals) {
             updateComponentPreRender(instance, instance.next)
             instance.next = null
           }
-          invokeHooks(instance.bu, instance, 'beforeUpdate hook') // onBeforeUpdate
+          invokeBeforeRenderHooks(instance.bu, instance, 'beforeUpdate hook') // onBeforeUpdate
           const nextTree = renderComponentRoot(instance)
           const prevTree = instance.subTree
+          // Ask where the component stands NOW. The container it was mounted into
+          // may be out of date: KeepAlive and Teleport move live components.
+          const currentContainer = options.parentNode(getFirstHostNode(prevTree)) || container
           instance.subTree = nextTree
-          patch(prevTree, nextTree, container, anchor)
+          patch(prevTree, nextTree, currentContainer, null)
           instance.vnode.el = nextTree.el
           pendingPostHooks = instance.u // onUpdated — see the update runner below
         }
@@ -252,11 +286,17 @@ export function createComponentSystem(internals) {
     // hooks run once we're outside the effect. Still synchronous, and children's
     // hooks still fire before the parent's (they ran inside our patch).
     const update = (instance.update = () => {
+      const isFirstRun = !instance.isMounted
       effect.run()
       const hooks = pendingPostHooks
       pendingPostHooks = null
       if (hooks) {
         invokeHooks(hooks, instance, hooks === instance.m ? 'mounted hook' : 'updated hook')
+      }
+      // The first appearance under KeepAlive counts as an activation as well, so
+      // onActivated/onDeactivated always come in pairs.
+      if (isFirstRun && instance.vnode.__shouldKeepAlive) {
+        invokeKeepAliveHooks(instance, 'a', 'activated hook')
       }
     })
     let pendingPostHooks = null
@@ -286,11 +326,16 @@ export function createComponentSystem(internals) {
       // survives until the component is shown again.
       move(instance.subTree, keepAliveStorage(), null)
       instance.isDeactivated = true
-      invokeHooks(instance.da, instance, 'deactivated hook') // onDeactivated
+      invokeKeepAliveHooks(instance, 'da', 'deactivated hook') // onDeactivated
       return
     }
 
     invokeHooks(instance.bum, instance, 'beforeUnmount hook') // onBeforeUnmount
+    // Goes away together with its KeepAlive while being shown: that is the end of
+    // its active period too (hidden ones were already told).
+    if (vnode.__shouldKeepAlive && !instance.isDeactivated) {
+      invokeKeepAliveHooks(instance, 'da', 'deactivated hook')
+    }
     // If this is a KeepAlive going away FOR REAL, its cached children must be
     // destroyed too, not stashed again — flag it before touching the subtree.
     if (instance.type.__isKeepAlive) instance.__keepAliveTearingDown = true
@@ -353,6 +398,9 @@ function createComponentInstance(vnode, parent) {
     // provides inherits from the parent (or app-level) — see apiInject.
     provides: parent ? parent.provides : appContext.provides,
     propsOptions: normalizePropsOptions(vnode.type.props),
+    propsDefaults: {}, // results of default() factories, computed once per instance
+    emitKeys: normalizeEmits(vnode.type.emits), // declared events: { 'onClick', ... }
+    emittedOnce: null, // @event.once handlers that have already fired
     props: {},
     attrs: {},
     slots: {},
@@ -373,6 +421,9 @@ function createComponentInstance(vnode, parent) {
     emit: null,
   }
   instance.emit = emit.bind(null, instance)
+  // An error in a watcher created in setup() takes the same route as an error in
+  // a hook: onErrorCaptured → app.config.errorHandler → console.
+  instance.scope.onError = (err) => handleError(err, instance, 'watcher callback')
   return instance
 }
 
@@ -410,10 +461,14 @@ function setupStatefulComponent(instance) {
       attrs: instance.attrs,
     }
     // Run setup inside the instance's effect scope: watchers and computeds it
-    // creates are recorded there and stopped together on unmount.
+    // creates are recorded there and stopped together on unmount. untracked —
+    // because the parent's render effect is active right now, and what the child
+    // reads here is none of the parent's business.
     let setupResult
     try {
-      setupResult = instance.scope.run(() => setup(instance.props, setupContext))
+      setupResult = untracked(() =>
+        instance.scope.run(() => setup(instance.props, setupContext)),
+      )
     } catch (err) {
       // setup() is user code: report through the error chain (onErrorCaptured →
       // app.config.errorHandler → console) and continue with an empty state —
@@ -433,6 +488,11 @@ function setupStatefulComponent(instance) {
       // setup returned a state object. proxyRefs unwraps .value so the template
       // can write count instead of count.value.
       instance.setupState = proxyRefs(setupResult)
+      if (typeof setupResult.then === 'function') {
+        console.warn(
+          '[minivue] setup() returned a Promise. async setup() is not supported: load data in onMounted instead.',
+        )
+      }
     }
   }
 
@@ -448,7 +508,16 @@ const compileCache = new WeakMap()
 function finishComponentSetup(instance) {
   const Component = instance.type
   if (!instance.render) {
-    if (Component.render) {
+    if (typeof Component === 'function') {
+      // A functional component: (props, { attrs, slots, emit }) => vnode. No setup,
+      // no state. Props need not be declared — then it simply gets everything.
+      instance.render = () =>
+        Component(Component.props ? instance.props : instance.attrs, {
+          attrs: instance.attrs,
+          slots: instance.slots,
+          emit: instance.emit,
+        })
+    } else if (Component.render) {
       instance.render = Component.render
     } else if (Component.template && compile) {
       // The compiler from layer 4 turns a template string into a render function.
@@ -481,17 +550,36 @@ function renderComponentRoot(instance) {
     handleError(err, instance, 'render function')
     result = null
   }
-  const root = normalizeVNode(result)
+  let root = normalizeVNode(result)
+  // A slot's vnode returned as the root for the second time, after it had been
+  // taken off the page — it needs a fresh copy (see cloneVNode).
+  if (root.el && root !== instance.subTree) root = cloneVNode(root)
 
   // Fall-through attrs: everything passed to the component but NOT declared in
   // its props (class, id, onClick...) lands on the root element — that's what
   // makes h(Button, { class: 'primary' }) work without Button declaring class.
-  // Vue rules: only for a single ELEMENT root (a fragment has nowhere to put
-  // them), and the component can opt out with `inheritAttrs: false`.
-  if (type.inheritAttrs !== false && typeof root.type === 'string' && attrs) {
-    const keys = Object.keys(attrs)
-    if (keys.length) {
-      root.props = mergeFallthroughAttrs(root.props, attrs)
+  // Vue rules: only for a single root (a fragment has nowhere to put them), and
+  // the component can opt out with `inheritAttrs: false`. If the root is itself a
+  // component, the attrs go to it, and it passes them further down.
+  const isElementRoot = typeof root.type === 'string'
+  const isComponentRoot =
+    typeof root.type === 'function' ||
+    (root.type && typeof root.type === 'object' && !root.type.__isTeleport)
+  if (isElementRoot || isComponentRoot) {
+    let extra = type.inheritAttrs === false ? {} : attrs
+    if (typeof type === 'function' && !type.props) {
+      // Undeclared props of a functional component are its data, not HTML
+      // attributes. Only what always belongs to the element falls through.
+      extra = Object.fromEntries(
+        Object.entries(attrs).filter(([key]) => /^(class|style|on[A-Z].*)$/.test(key)),
+      )
+    }
+    const dirs = instance.vnode.dirs // <Child v-focus /> acts on the child's root
+    // The root vnode is copied, not modified: the component may return the same
+    // object on every render, and the attrs would pile up on it.
+    if (Object.keys(extra).length || dirs) {
+      root = { ...root, props: mergeFallthroughAttrs(root.props, extra) }
+      if (dirs) root.dirs = [...(root.dirs || []), ...dirs]
     }
   }
   return root
@@ -511,15 +599,8 @@ function mergeFallthroughAttrs(props, attrs) {
     } else if (key === 'style') {
       // Style stays an array — normalizeStyle (used by patchProp/SSR) merges it.
       merged.style = existing != null ? [existing, incoming] : incoming
-    } else if (
-      /^on[A-Z]/.test(key) &&
-      typeof existing === 'function' &&
-      typeof incoming === 'function'
-    ) {
-      merged[key] = (...args) => {
-        existing(...args)
-        incoming(...args)
-      }
+    } else if (/^on[A-Z]/.test(key)) {
+      merged[key] = mergeHandlers(existing, incoming)
     } else {
       merged[key] = incoming
     }
@@ -553,9 +634,25 @@ function normalizePropsOptions(raw) {
 // The default may be a factory: object/array defaults MUST be functions, or
 // every instance would share one mutable object. A function default is called —
 // unless the prop's declared type IS Function (then the function is the value).
-function resolvePropDefault(opt) {
+// The result is remembered per instance: calling the factory on every parent
+// render would hand the child a "new" array each time and wake its watchers.
+function resolvePropDefault(instance, key, opt) {
   const def = opt.default
-  return typeof def === 'function' && opt.type !== Function ? def() : def
+  if (typeof def !== 'function' || opt.type === Function) return def
+  const cache = instance.propsDefaults
+  if (!(key in cache)) cache[key] = def()
+  return cache[key]
+}
+
+// Boolean props behave like HTML attributes: <Modal closable> means true (though
+// the template passes an empty string), and an absent one means false.
+function castBoolean(key, value, isAbsent, opt) {
+  const types = Array.isArray(opt.type) ? opt.type : [opt.type]
+  if (!types.includes(Boolean)) return value
+  if (isAbsent) return false
+  // [String, Boolean] — String comes first, so an empty string stays a string.
+  const stringFirst = types.includes(String) && types.indexOf(String) < types.indexOf(Boolean)
+  return !stringFirst && (value === '' || value === camelToKebab(key)) ? true : value
 }
 
 // Dev-time type check: warn (never throw) when the passed value doesn't match
@@ -593,64 +690,73 @@ function matchesPropType(value, type) {
   }
 }
 
-function initProps(instance) {
-  const raw = instance.vnode.props || {}
+// emits: ['close'] or { close: null } → Set { 'onClose' }. A declared event belongs
+// to the component. Without the declaration its listener would ALSO fall through
+// to the root element, and a button that emits 'click' would report it twice.
+function normalizeEmits(emits) {
+  const names = Array.isArray(emits) ? emits : Object.keys(emits || {})
+  const keys = new Set()
+  for (const name of names) {
+    const key = toHandlerKey(camelize(name))
+    keys.add(key).add(key + 'Once')
+  }
+  return keys
+}
+
+// Sort what the parent passed into declared props and fall-through attrs.
+function resolveProps(instance, raw) {
   const options = instance.propsOptions
   const props = {}
   const attrs = {}
   for (const key in raw) {
     if (key === 'key') continue
-    if (options.has(key)) props[key] = raw[key]
-    else attrs[key] = raw[key]
+    // user-name in a template and userName in the declaration are the same prop.
+    const name = options.has(key) ? key : camelize(key)
+    if (options.has(name)) props[name] = raw[key]
+    else if (!instance.emitKeys.has(key)) attrs[key] = raw[key]
   }
-  // Object-syntax extras: defaults for absent props, required/type warnings.
+  // Every declared prop gets a key, even if nothing was passed (then the value is
+  // the default, false for a Boolean, or undefined).
   for (const [key, opt] of options) {
-    if (key in props) {
-      validatePropType(key, props[key], opt)
+    const isAbsent = !(key in props)
+    if (props[key] === undefined && 'default' in opt) {
+      props[key] = resolvePropDefault(instance, key, opt)
     } else {
-      if (opt.required) console.warn(`[minivue] Missing required prop: "${key}"`)
-      if ('default' in opt) props[key] = resolvePropDefault(opt)
+      props[key] = castBoolean(key, props[key], isAbsent, opt)
     }
+    if (isAbsent && opt.required) console.warn(`[minivue] Missing required prop: "${key}"`)
+    if (!isAbsent) validatePropType(key, props[key], opt)
   }
+  return { props, attrs }
+}
+
+function initProps(instance) {
+  const { props, attrs } = resolveProps(instance, instance.vnode.props || {})
   // Make props reactive: if the parent passes a new value, a component that read
-  // props in render/computed/watch will react.
-  instance.props = reactive(props)
+  // props in render/computed/watch will react. SHALLOW — because the values belong
+  // to the parent and must arrive exactly as they are: a plain object stays plain,
+  // a readonly one stays readonly.
+  instance.props = shallowReactive(props)
   instance.attrs = attrs
 }
 
 function updateProps(instance, nextVNode) {
-  const raw = nextVNode.props || {}
-  const options = instance.propsOptions
-  const { props, attrs } = instance
-  // Update and add.
-  for (const key in raw) {
-    if (key === 'key') continue
-    if (options.has(key)) {
-      props[key] = raw[key]
-      validatePropType(key, raw[key], options.get(key))
-    } else {
-      attrs[key] = raw[key]
-    }
-  }
-  // Remove declared props that are no longer passed (fall back to the default).
-  for (const key in props) {
-    if (!(key in raw)) {
-      const opt = options.get(key)
-      if (opt && 'default' in opt) props[key] = resolvePropDefault(opt)
-      else delete props[key]
-    }
-  }
-  // Remove stale fall-through attrs too — otherwise a class or id the parent
-  // stopped passing would stick to the root element forever.
+  const next = resolveProps(instance, nextVNode.props || {})
+  // All declared props are always present, so a plain assignment covers changed,
+  // added and disappeared ones alike. Equal values wake nobody (hasChanged).
+  Object.assign(instance.props, next.props)
+  // Same attrs object, new contents (setup may have captured the reference).
+  // Whatever the parent stopped passing must go, or an old class would stick.
+  const { attrs } = instance
   for (const key in attrs) {
-    if (!(key in raw)) delete attrs[key]
+    if (!(key in next.attrs)) delete attrs[key]
   }
+  Object.assign(attrs, next.attrs)
 }
 
 // ---- emit -----------------------------------------------------------------
 // A component "shouts up" about an event: emit('increment'). The parent listens
 // to it as onIncrement. So emit looks for an onXxx handler in the component's props.
-const camelize = (str) => str.replace(/-(\w)/g, (_, c) => (c ? c.toUpperCase() : ''))
 const toHandlerKey = (event) => 'on' + event[0].toUpperCase() + event.slice(1)
 
 function emit(instance, event, ...args) {
@@ -658,10 +764,23 @@ function emit(instance, event, ...args) {
   // Exact name first (emit('valueChange') → onValueChange), then the camelized
   // form: templates emit kebab-case ('value-change') while parents listen in
   // camelCase — 'onValue-change' would never match anything.
-  const handler = props[toHandlerKey(event)] || props[toHandlerKey(camelize(event))]
+  const exact = toHandlerKey(event)
+  const camel = toHandlerKey(camelize(event))
   // The handler is user code — route a throw to the error chain, don't let it
   // unwind through the child's render that called emit.
-  if (handler) callWithErrorHandling(handler, instance, `"${event}" event handler`, args)
+  const call = (handler) =>
+    callWithErrorHandling(handler, instance, `"${event}" event handler`, args)
+  const handler = props[exact] || props[camel]
+  if (handler) call(handler)
+
+  // @close.once="..." on a component arrives as onCloseOnce. There is no
+  // addEventListener here to do the counting for us, so we remember it ourselves.
+  const onceHandler = props[exact + 'Once'] || props[camel + 'Once']
+  const fired = instance.emittedOnce || (instance.emittedOnce = new Set())
+  if (onceHandler && !fired.has(camel)) {
+    fired.add(camel)
+    call(onceHandler)
+  }
 }
 
 // ---- slots ----------------------------------------------------------------
@@ -671,13 +790,16 @@ function emit(instance, event, ...args) {
 function normalizeSlots(children) {
   if (children == null) return {}
   if (Array.isArray(children)) {
-    return { default: () => children }
+    // A copy of the array on every call: a slot may be rendered in two places, and
+    // the renderer writes into the array of children it is given.
+    return { default: () => children.slice() }
   }
   if (typeof children === 'object' && !isVNode(children)) {
     const slots = {}
     for (const name in children) {
       const value = children[name]
-      slots[name] = typeof value === 'function' ? value : () => value
+      if (typeof value === 'function') slots[name] = value
+      else slots[name] = () => (Array.isArray(value) ? value.slice() : [value])
     }
     return slots
   }
@@ -737,7 +859,7 @@ const PublicInstanceHandlers = {
   },
   // has is needed for with(ctx) in compiled templates (layer 4). with asks "does
   // ctx have this identifier?": for state/props we answer "yes" (take it from ctx),
-  // for h/_s/Fragment "no" (they come from the generator's outer scope).
+  // for _h/_s/_Fragment "no" (they come from the generator's outer scope).
   //
   // The answer for everything ELSE is a safety decision. Saying "no" would let
   // the identifier fall through `with` to the real JavaScript globals — so a
@@ -749,6 +871,10 @@ const PublicInstanceHandlers = {
   //     undefined for it — and we warn once so the typo is still discoverable.
   has(instance, key) {
     if (typeof key !== 'string') return false // e.g. Symbol.unscopables from `with`
+    // The compiler's own helpers (_h, _s...) must fall through to the render
+    // function's outer scope (see createRenderFunction in packages/compiler).
+    // Checked first: no name in setup() may shadow them.
+    if (RENDER_HELPERS.has(key)) return false
     const { setupState, props } = instance
     if (
       (setupState && key in setupState) ||
@@ -760,9 +886,6 @@ const PublicInstanceHandlers = {
     // App-level global properties are resolved by the get trap.
     const globalProps = instance.appContext.config.globalProperties
     if (globalProps && key in globalProps) return true
-    // The compiler's own helpers must fall through to the render function's
-    // outer scope (see createRenderFunction in packages/compiler/compile.js).
-    if (RENDER_HELPERS.has(key)) return false
     if (TEMPLATE_GLOBALS_WHITELIST.has(key)) return false
     // Unknown identifier: claim it so it resolves to undefined instead of
     // throwing a ReferenceError — and tell the developer about it, once.
@@ -782,14 +905,16 @@ const PublicInstanceHandlers = {
 const TEMPLATE_GLOBALS_WHITELIST = new Set([
   'Math', 'Date', 'JSON', 'Number', 'String', 'Boolean', 'Array', 'Object',
   'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'console',
-  'Infinity', 'NaN', 'undefined',
+  'Infinity', 'NaN', 'undefined', 'Intl', 'Map', 'Set', 'RegExp', 'BigInt', 'Symbol', 'Error',
+  'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent',
 ])
 
 // Helper names the compiler injects into the render function's scope — the
 // has trap must NOT claim these. Kept in sync with createRenderFunction in
 // packages/compiler/compile.js.
 const RENDER_HELPERS = new Set([
-  'h', 'Fragment', '_s', '_l', '_c', '_key', '_cd', '_wd', '_dir', '_m', '_th',
+  '_h', '_Fragment', '_s', '_n', '_l', '_c', '_key', '_cd', '_wd', '_dir', '_m', '_mh', '_th',
+  '_checked', '_toggle',
 ])
 
 // Warn about each missing property only once per process — a render effect

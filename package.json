@@ -8,7 +8,8 @@
     "test": "node --test test/*.test.mjs",
     "serve": "node scripts/serve.js",
     "e2e": "node examples/kanban/e2e.mjs",
-    "e2e:shop": "node examples/shop/e2e.mjs"
+    "e2e:shop": "node examples/shop/e2e.mjs",
+    "e2e:dom": "node test/browser/dom.mjs"
   },
   "author": "Serik Muradov <sirserik@gmail.com>",
   "license": "MIT",

@@ -20,6 +20,7 @@
 // one file.
 import { getCurrentInstance } from './component.js'
 import { callWithErrorHandling } from './errorHandling.js'
+import { untracked, pauseTracking, resetTracking } from '../reactivity/index.js'
 
 // Each stage has a short key under which the instance stores its array of hooks.
 // bm = beforeMount, m = mounted, bu = beforeUpdate, u = updated,
@@ -72,11 +73,28 @@ export const onErrorCaptured = createHook('ec')
  * Invoke every hook in a list (the list may be undefined — then it's a no-op).
  * Hooks are user code, so each runs through callWithErrorHandling: one throwing
  * onMounted must not abort the mount or the sibling hooks after it.
+ * They run untracked: a child's onMounted fires while the PARENT's render effect
+ * is still active, and an emit('ready') from it has to be able to update the parent.
  * @param {Function[]|undefined} hooks
  * @param {object|null} [instance] Owning component (for error routing).
  * @param {string} [type] Description used in error messages.
  */
 export function invokeHooks(hooks, instance = null, type = 'lifecycle hook') {
   if (!hooks) return
+  untracked(() => {
+    for (const hook of hooks) callWithErrorHandling(hook, instance, type)
+  })
+}
+
+/**
+ * The same for onBeforeMount/onBeforeUpdate, which run INSIDE the component's own
+ * render effect. Here the effect stays active on purpose: a state change made
+ * right before rendering is picked up by that very render, so it must not
+ * schedule another one. Only the tracking of reads is switched off.
+ */
+export function invokeBeforeRenderHooks(hooks, instance, type) {
+  if (!hooks) return
+  pauseTracking()
   for (const hook of hooks) callWithErrorHandling(hook, instance, type)
+  resetTracking()
 }

@@ -401,12 +401,15 @@ test('M4: onActivated/onDeactivated fire on stash/restore', async () => {
   }
   const root = createRoot()
   render(createVNode(App), root)
+  assert.deepEqual(log, ['activated']) // the first appearance counts too, as in Vue
   tab.value = 'other'
   await nextTick()
-  assert.deepEqual(log, ['deactivated'])
+  assert.deepEqual(log, ['activated', 'deactivated'])
   tab.value = 'inner'
   await nextTick()
-  assert.deepEqual(log, ['deactivated', 'activated'])
+  assert.deepEqual(log, ['activated', 'deactivated', 'activated'])
+  render(null, root)
+  assert.equal(log.at(-1), 'deactivated')
 })
 
 test('M4: unmounting a tree with KeepAlive truly destroys the cached instances', async () => {

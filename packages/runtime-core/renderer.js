@@ -13,7 +13,8 @@
 //    mount* / patch* / unmount — concrete mount/update operations
 // ============================================================================
 
-import { Text, Fragment, normalizeVNode } from './vnode.js'
+import { Text, Fragment, normalizeVNode, cloneVNode } from './vnode.js'
+import { untracked } from '../reactivity/index.js'
 
 /**
  * Create a renderer bound to a set of platform node operations (nodeOps).
@@ -39,7 +40,7 @@ export function createRenderer(options) {
   // -------------------------------------------------------------------------
   //  patch — the heart of the renderer. Compares n1 ("was") and n2 ("is now").
   //   n1 === null           → this is the node's first appearance, mount it.
-  //   n1.type !== n2.type   → nodes are incompatible: remove the old, mount new.
+  //   type or key differ    → these are different nodes: remove the old, mount new.
   //   otherwise             → update in place (the most common and cheapest path).
   //  anchor — the "anchor": which node to insert before (needed to land in the
   //  right spot among siblings). null means "at the end".
@@ -49,11 +50,12 @@ export function createRenderer(options) {
     if (n1 === n2) return
 
     // Nodes of different types can't be updated into one another (a div won't
-    // become a span). Remove the old one and continue down the mount branch.
+    // become a span), and a different key says "this is another item, start from
+    // scratch". Remove the old one and continue down the mount branch.
     // The replacement must land where the OLD node stood — not at the caller's
     // anchor (which is often "end of container") — so ask the old vnode for
     // its right neighbor BEFORE unmounting it.
-    if (n1 && n1.type !== n2.type) {
+    if (n1 && !isSameVNode(n1, n2)) {
       anchor = getNextHostNode(n1)
       unmount(n1)
       n1 = null
@@ -90,6 +92,15 @@ export function createRenderer(options) {
     }
     const edge = vnode.anchor || vnode.el // fragments end at their anchor
     return edge ? hostNextSibling(edge) : null
+  }
+
+  // The other edge: the FIRST real node of a vnode, the one siblings are inserted
+  // before. For a component we ask its subtree every time instead of trusting
+  // vnode.el: if a component nested in it swapped its root element (v-if/v-else),
+  // only that inner vnode learned about it.
+  function getFirstHostNode(vnode) {
+    while (vnode.component && vnode.component.subTree) vnode = vnode.component.subTree
+    return vnode.el
   }
 
   // ---------------------------------------------------------------------------
@@ -208,11 +219,12 @@ export function createRenderer(options) {
   function mountElement(vnode, container, anchor) {
     const { type, props, children } = vnode
     // 1. Create the element itself and remember a reference to it in vnode.el.
-    const el = (vnode.el = hostCreateElement(type))
+    const el = (vnode.el = hostCreateElement(type, container))
 
     // 2. Set attributes and handlers. oldValue = null (there aren't any yet).
     for (const key in props) {
       if (key === 'key') continue // key is internal, not written to the DOM
+      if (key === 'value') continue // goes last, see step 5
       hostPatchProp(el, key, null, props[key])
     }
 
@@ -229,24 +241,33 @@ export function createRenderer(options) {
       mountChildren(children, el, null)
     }
 
-    // 5. Custom directives: the element is already in the DOM — call their mounted hook.
+    // 5. value — only now. A <select> can take a value only when its <option>s
+    //    exist, and a range input clips it by min/max, which must be set first.
+    if ('value' in props) hostPatchProp(el, 'value', null, props.value)
+
+    // 6. Custom directives: the element is already in the DOM — call their mounted hook.
     invokeDirectives(vnode, 'mounted')
   }
 
-  // Call the like-named hook of every directive attached to the vnode.
+  // Call the like-named hook of every directive attached to the vnode. A hook is
+  // user code in the middle of a render, hence untracked: v-measure writing the
+  // element's size into state must be able to cause a new render.
   function invokeDirectives(vnode, name) {
     const dirs = vnode.dirs
     if (!dirs) return
     for (const binding of dirs) {
       const hook = binding.dir && binding.dir[name]
-      if (hook) hook(vnode.el, binding, vnode)
+      if (hook) untracked(() => hook(vnode.el, binding, vnode))
     }
   }
 
   function mountChildren(children, container, anchor) {
     for (let i = 0; i < children.length; i++) {
       // Normalize: strings/numbers become text VNodes.
-      const child = (children[i] = normalizeVNode(children[i]))
+      let child = normalizeVNode(children[i])
+      // Already standing somewhere on the page (a slot rendered twice) — copy it.
+      if (child.el) child = cloneVNode(child)
+      children[i] = child
       patch(null, child, container, anchor)
     }
   }
@@ -257,10 +278,19 @@ export function createRenderer(options) {
     patchProps(el, n1.props, n2.props)
     patchChildren(n1, n2, el, null)
 
+    // value after the children, for the same reason as in mountElement. For a
+    // <select> we write it even when unchanged: the list of options may have been
+    // re-rendered, and the browser forgets the choice.
+    const prevValue = n1.props.value
+    const nextValue = n2.props.value
+    if (prevValue !== nextValue || (n2.type === 'select' && 'value' in n2.props)) {
+      hostPatchProp(el, 'value', prevValue, nextValue)
+    }
+
     // Directives: carry the previous values into oldValue and call the updated hook.
     if (n2.dirs) {
       n2.dirs.forEach((binding, i) => {
-        binding.oldValue = n1.dirs ? n1.dirs[i].value : undefined
+        binding.oldValue = n1.dirs && n1.dirs[i] ? n1.dirs[i].value : undefined
       })
       invokeDirectives(n2, 'updated')
     }
@@ -270,7 +300,7 @@ export function createRenderer(options) {
   function patchProps(el, oldProps, newProps) {
     // Update and add.
     for (const key in newProps) {
-      if (key === 'key') continue
+      if (key === 'key' || key === 'value') continue // value: see patchElement
       const prev = oldProps[key]
       const next = newProps[key]
       if (prev !== next) {
@@ -279,7 +309,7 @@ export function createRenderer(options) {
     }
     // Remove what's no longer present in the new props.
     for (const key in oldProps) {
-      if (key === 'key') continue
+      if (key === 'key' || key === 'value') continue
       if (!(key in newProps)) {
         hostPatchProp(el, key, oldProps[key], null)
       }
@@ -311,7 +341,7 @@ export function createRenderer(options) {
     } else {
       // Became empty.
       if (Array.isArray(c1)) unmountChildren(c1)
-      else if (typeof c1 === 'string') hostSetElementText(container, '')
+      else if (c1 != null) hostSetElementText(container, '') // was text or a number
     }
   }
 
@@ -332,7 +362,12 @@ export function createRenderer(options) {
   // -------------------------------------------------------------------------
   function patchKeyedChildren(c1, c2, container, parentAnchor) {
     // Normalize the new children up front (strings → text VNodes).
-    for (let i = 0; i < c2.length; i++) c2[i] = normalizeVNode(c2[i])
+    // A vnode that is already mounted and is not simply standing in its old place
+    // gets copied — see cloneVNode.
+    for (let i = 0; i < c2.length; i++) {
+      c2[i] = normalizeVNode(c2[i])
+      if (c2[i].el && c2[i] !== c1[i]) c2[i] = cloneVNode(c2[i])
+    }
 
     let i = 0
     let e1 = c1.length - 1 // last index in the old list
@@ -356,7 +391,7 @@ export function createRenderer(options) {
       if (i <= e2) {
         // The anchor is the node standing right after the inserted range.
         const nextPos = e2 + 1
-        const anchor = nextPos < c2.length ? c2[nextPos].el : parentAnchor
+        const anchor = nextPos < c2.length ? getFirstHostNode(c2[nextPos]) : parentAnchor
         while (i <= e2) {
           patch(null, c2[i], container, anchor)
           i++
@@ -424,7 +459,8 @@ export function createRenderer(options) {
       for (let k = toBePatched - 1; k >= 0; k--) {
         const newIndex = s2 + k
         const newChild = c2[newIndex]
-        const anchor = newIndex + 1 < c2.length ? c2[newIndex + 1].el : parentAnchor
+        const anchor =
+          newIndex + 1 < c2.length ? getFirstHostNode(c2[newIndex + 1]) : parentAnchor
 
         if (newIndexToOldIndex[k] === 0) {
           // There was no pair — this is a new node, mount it.
@@ -604,7 +640,7 @@ export function createRenderer(options) {
       // the HTML (setAttribute is idempotent), but events are added here.
       vnode.el = node
       for (const key in vnode.props) {
-        if (key !== 'key') hostPatchProp(node, key, null, vnode.props[key])
+        if (key !== 'key' && key !== 'value') hostPatchProp(node, key, null, vnode.props[key])
       }
       // Hydrate the children via childNodes. Normalize them IN PLACE (like
       // mountChildren does) — later patches diff against these very arrays.
@@ -614,8 +650,31 @@ export function createRenderer(options) {
           const child = (vnode.children[i] = normalizeVNode(vnode.children[i]))
           cur = hydrateNode(cur, child, node)
         }
+        // Nodes the client tree knows nothing about: left alone, they would stay
+        // on the page forever, because no vnode owns them.
+        while (cur) {
+          console.warn('[minivue] Hydration mismatch: extra server-rendered node removed.', cur)
+          const next = hostNextSibling(cur)
+          hostRemove(cur)
+          cur = next
+        }
+      } else if (vnode.children != null && node.textContent !== String(vnode.children)) {
+        // Plain text content: the client has the live state, trust it.
+        console.warn(
+          `[minivue] Hydration text mismatch: server "${node.textContent}" vs client "${vnode.children}"`,
+        )
+        hostSetElementText(node, String(vnode.children))
       }
+      if ('value' in vnode.props) hostPatchProp(node, 'value', null, vnode.props.value)
+      invokeDirectives(vnode, 'mounted') // v-focus must work on a hydrated page too
       return hostNextSibling(node)
+    }
+
+    if (type && type.__isTeleport) {
+      // The server renders nothing for a Teleport (its target is another part of
+      // the page), so there is nothing to adopt: mount it here as usual.
+      processTeleport(null, vnode, parent, node)
+      return node
     }
 
     if (typeof type === 'object' || typeof type === 'function') {
@@ -656,6 +715,7 @@ export function createRenderer(options) {
       hydrateNode,
       move,
       getNextHostNode,
+      getFirstHostNode,
     })
     processComponent = api.processComponent
     unmountComponent = api.unmountComponent

@@ -14,9 +14,10 @@ import { createAppContext } from './component.js'
  * Factory: takes a platform-specific render function (the browser one from
  * runtime-dom) and returns a createApp that uses that render.
  * @param {(vnode: any, container: any) => void} render Platform render function.
+ * @param {(container: any) => void} [prepareContainer] Called right before mounting.
  * @returns {(rootComponent: object, rootProps?: object|null) => object} The createApp function.
  */
-export function createAppAPI(render) {
+export function createAppAPI(render, prepareContainer) {
   /**
    * Create an application instance rooted at the given component.
    * @param {object} rootComponent The root component definition.
@@ -76,6 +77,13 @@ export function createAppAPI(render) {
           typeof containerOrSelector === 'string'
             ? document.querySelector(containerOrSelector)
             : containerOrSelector
+        if (!rootContainer) {
+          // Without this check the first insert would fail with an obscure
+          // "Cannot read properties of null".
+          console.warn(`[minivue] mount(): container "${containerOrSelector}" was not found.`)
+          return
+        }
+        if (prepareContainer) prepareContainer(rootContainer)
 
         // Wrap the root component in a vnode and attach the app context to it —
         // from here it is inherited by the whole tree.

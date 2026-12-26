@@ -45,6 +45,7 @@ export const Teleport = {
 export const KeepAlive = {
   name: 'KeepAlive',
   __isKeepAlive: true,
+  inheritAttrs: false, // the root vnode is the cached child — leave it as it is
   setup(props, { slots }) {
     // The KeepAlive instance OWNS its cache. When the KeepAlive itself is
     // unmounted, unmountComponent (component.js) walks this cache and truly
@@ -121,7 +122,10 @@ export function defineAsyncComponent(source) {
 
   return {
     name: 'AsyncComponentWrapper',
-    setup() {
+    // Props and slots are meant for the REAL component. We hand them over
+    // ourselves so they do not end up on the "Loading…" placeholder.
+    inheritAttrs: false,
+    setup(props, { attrs, slots }) {
       const instance = getCurrentInstance()
       const loaded = ref(false)
       const error = ref(null)
@@ -138,7 +142,7 @@ export function defineAsyncComponent(source) {
         })
 
       return () => {
-        if (loaded.value && resolvedComponent) return h(resolvedComponent)
+        if (loaded.value && resolvedComponent) return h(resolvedComponent, { ...attrs }, { ...slots })
         if (error.value) {
           return options.errorComponent ? h(options.errorComponent) : h('span', 'Loading failed')
         }

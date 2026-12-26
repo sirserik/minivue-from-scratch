@@ -38,6 +38,13 @@ export function createVNode(type, props = null, children = null) {
     props = { ...props }
     delete props.key
   }
+  // The renderer works with arrays of children (or plain text). Bring the other
+  // forms to that: h('div', {}, vnode) — a single vnode; h(Fragment, null, 'text')
+  // — a fragment or a Teleport has no element of its own to hold bare text.
+  const needsArray = type === Fragment || (type && type.__isTeleport)
+  if (isVNode(children) || (needsArray && !Array.isArray(children))) {
+    children = children == null ? [] : [children]
+  }
   return {
     type,
     props: props || {},
@@ -66,7 +73,7 @@ export function createVNode(type, props = null, children = null) {
  * @param {string|Array|null} [children] Child content when props is given.
  * @returns {object} The VNode.
  */
-export function h(type, propsOrChildren = null, children = null) {
+export function h(type, propsOrChildren = null, children = null, ...rest) {
   // The second argument may be either props (an object) or children directly
   // (a string/array/VNode). Figure out which one was actually passed.
   if (arguments.length === 2) {
@@ -82,8 +89,26 @@ export function h(type, propsOrChildren = null, children = null) {
     return createVNode(type, null, propsOrChildren)
   }
 
+  // h('p', null, 'a', 'b') — children listed one by one.
+  if (rest.length) children = [children, ...rest]
+
   // Full form h(type, props, children).
   return createVNode(type, propsOrChildren, children)
+}
+
+/**
+ * Copy a VNode together with its children, as if it had never been mounted.
+ * One vnode describes ONE place on the page (its el points there). When the same
+ * vnode turns up in a second place — a component rendered its slot twice — the
+ * renderer mounts a copy, so the two places do not fight over one el.
+ * @param {object} vnode VNode to copy.
+ * @returns {object} A fresh VNode.
+ */
+export function cloneVNode(vnode) {
+  const children = Array.isArray(vnode.children)
+    ? vnode.children.map((child) => (isVNode(child) ? cloneVNode(child) : child))
+    : vnode.children
+  return { ...vnode, children, el: null, anchor: null, component: null }
 }
 
 /**

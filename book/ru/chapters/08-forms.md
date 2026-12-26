@@ -59,14 +59,14 @@ styleToString({ color: 'red', fontSize: '14px' }) // 'color:red;font-size:14px'
 - `select` → `:value` + `@change`.
 
 ```js
-// The value from the event, honoring the .trim / .number modifiers.
-// Both may be present at once: trim first, then convert (like Vue).
+// Значение из события с учётом .trim / .number.
+// Могут стоять оба сразу: сначала обрезаем, потом превращаем в число.
 let valueExpr = `$event.target.${field}`
 if (mods.includes('trim')) valueExpr = `${valueExpr}.trim()`
-if (mods.includes('number')) valueExpr = `Number(${valueExpr})`
+if (mods.includes('number') || type === 'number') valueExpr = `_n(${valueExpr})`
 
 directives.binds.push({ arg: prop, exp })
-directives.ons.push({ event, exp: `${exp} = ${valueExpr}`, modifiers: [] })
+listen(event, `${exp} = ${valueExpr}`) // добавить обработчик ПЕРВЫМ в список
 ```
 
 Дальше это идёт по обычному пути генерации props — никакого особого узла.
@@ -75,6 +75,26 @@ directives.ons.push({ event, exp: `${exp} = ${valueExpr}`, modifiers: [] })
 на `change` — синхронизация по blur/Enter, а не на каждое нажатие. Тест «ввод
 обновляет состояние» проверяет обе стороны: и что состояние показывается в поле, и
 что ввод его меняет.
+
+Помощник `_n` — это `parseFloat`, который возвращает исходный текст, если числа не
+вышло. Простой `Number` здесь подводит: `Number('')` равно `0`, и стоило стереть число в
+поле, как там появлялся ноль. Для `type="number"` модификатор писать не надо, такое поле
+и так хранит число.
+
+`listen` ставит наш обработчик первым. На поле часто висит ещё и свой `@input`, например
+проверка формы, и к моменту его вызова модель уже должна содержать новое значение.
+
+Отдельный случай — группа чекбоксов с одной моделью-массивом:
+
+```html
+<input type="checkbox" value="red" v-model="colors" />
+<input type="checkbox" value="blue" v-model="colors" />
+```
+
+Каждый включён, если его `value` есть в массиве, а щелчок добавляет или убирает значение.
+Массив там или обычное `true/false`, компилятор знать не может, это видно только во время
+работы. Поэтому он вставляет вызовы двух помощников, `_checked` и `_toggle`, а они уже
+смотрят на модель.
 
 Тонкость на стороне рантайма: для `value` и `checked` `patchProp` пишет не в
 атрибут, а в свойство элемента (`el.value`, `el.checked`). Атрибут задаёт лишь
@@ -98,33 +118,50 @@ directives.ons.push({ event, exp: `${exp} = ${valueExpr}`, modifiers: [] })
 
 ```js
 function genHandler(on) {
-  const exp = on.exp
-  // Listener options (.once/.capture/.passive) live in the prop name, not in
-  // the handler body — ignore them here.
+  const exp = on.exp.trim()
+  // .once/.capture/.passive живут в имени пропа, а не в теле обработчика
   const mods = (on.modifiers || []).filter((m) => !OPTION_MODS.includes(m))
-  const isMethodPath = /^[A-Za-z_$][\w$.]*$/.test(exp.trim())
+  const isPath = PATH_RE.test(exp)
+  const isFunction = isPath || FUNCTION_RE.test(exp)
 
-  // No modifiers — same as before (short code, backwards compatible).
-  if (mods.length === 0) {
-    return isMethodPath ? `(${exp})` : `$event => (${exp})`
+  // … без модификаторов — короткая форма из слоя 4 …
+
+  // С модификаторами — стрелочная функция, в начале которой стоят проверки.
+  const guards = genGuards(on.event, mods)
+  const call = isPath ? `${exp}($event)` : isFunction ? `(${exp})($event)` : exp
+  return `$event => { ${guards} ${call} }`
+}
+
+function genGuards(event, mods) {
+  const isKeyboard = /^key(?:up|down|press)$/.test(event)
+  const keys = []
+  let code = ''
+  for (const m of mods) {
+    if (m === 'stop') code += '$event.stopPropagation();'
+    else if (m === 'prevent') code += '$event.preventDefault();'
+    else if (m === 'self') code += 'if($event.target!==$event.currentTarget)return;'
+    else if (SYSTEM_MODS.includes(m)) code += `if(!$event.${m}Key)return;` // ctrl, shift…
+    // … .exact и кнопки мыши .left/.middle/.right …
+    else keys.push(m) // остальное — имя клавиши
   }
-
-  // With modifiers — wrap in an arrow function with the checks.
-  const guards = []
-  const keyMods = mods.filter((m) => KEY_MODS.includes(m))
-  if (keyMods.length) guards.push(`if(!_key($event,${JSON.stringify(keyMods)}))return;`)
-  if (mods.includes('stop')) guards.push('$event.stopPropagation();')
-  if (mods.includes('prevent')) guards.push('$event.preventDefault();')
-  if (mods.includes('self')) guards.push('if($event.target!==$event.currentTarget)return;')
-
-  const call = isMethodPath ? `${exp}($event)` : `(${exp})`
-  return `$event => { ${guards.join('')} ${call} }`
+  // Проверка клавиши идёт первой: на чужую клавишу не должно случиться ничего.
+  return isKeyboard && keys.length
+    ? `if(!_key($event,${JSON.stringify(keys)}))return;${code}`
+    : code
 }
 ```
 
+Проверки стоят в том порядке, в каком ты написал модификаторы, и порядок имеет значение.
+`@click.self.stop` сначала смотрит, свой ли это клик, и останавливает только свои.
+`@click.stop.self` останавливает всплытие любых.
+
+После модификаторов может не быть ничего: `@submit.prevent` без значения — это обработчик
+из одних проверок.
+
 Клавишные модификаторы (`.enter`, `.esc`, `.up` и другие) сверяются через помощник
 `_key`, который сопоставляет имя модификатора значению `event.key` (`enter` →
-`'Enter'`). Тесты проверяют и сгенерированный код, и поведение: `@click.prevent`
+`'Enter'`). Имена, которых нет в таблице, сравниваются с самим `event.key`, поэтому
+работают и `.s`, и `.f1`, и `.page-down`. Тесты проверяют и сгенерированный код, и поведение: `@click.prevent`
 действительно зовёт `preventDefault`, а `@keyup.enter` срабатывает только на Enter.
 
 Три модификатора стоят особняком. `.once`, `.capture` и `.passive` — не проверки
@@ -134,19 +171,29 @@ function genHandler(on) {
 Поэтому `genHandler` первым делом отфильтровывает их (`OPTION_MODS`) и строит
 проверки только из остальных.
 
-Важно, что путь «без модификаторов» мы оставили прежним — короткая ссылка `(inc)`
-или `$event => (count++)`. Так старый код и тесты из слоя 4 продолжают работать без
-изменений, а обёртка появляется только там, где реально есть модификаторы.
+Путь «без модификаторов» остался прежним — короткая ссылка `(inc)` или
+`$event => (count++)`. Обёртка появляется только там, где модификаторы есть.
+
+### Грабля: два обработчика одного события
+
+```html
+<input @keydown.enter="save" @keydown.esc="cancel" />
+```
+
+Для разметки это два атрибута, а для `props` — один ключ `onKeydown`. Первая версия
+писала его в объект дважды, а в JavaScript из двух одинаковых ключей выживает последний:
+Esc работал, Enter молчал. Та же беда была с `v-model` рядом с собственным `@input`.
+Теперь `genProps` собирает обработчики по имени события, и если их несколько, отдаёт
+помощнику `_mh` (`mergeHandlers`), который делает из них одну функцию.
 
 ## Что мы упростили
 
-Настоящий Vue поддерживает больше: несколько моделей на одном компоненте
-(`v-model:title` — модель с аргументом), `v-model` на множественном `select`,
-динамический `:type` (для него нужна runtime-директива — наш компилятор выбирает
-тип поля только по статическому `type`), системные модификаторы клавиш (`.ctrl`,
-`.shift`, `.exact`) и кнопки мыши. Мы взяли самое ходовое — текстовые поля, чекбокс,
-radio и select, объектный/массивный `class`/`style`, `.stop`/`.prevent`/`.self` и
-клавиши, модификаторы значения `.lazy`/`.trim`/`.number` и опции слушателя
+Настоящий Vue поддерживает больше: `v-model` на множественном `select`, динамический
+`:type` (для него нужна runtime-директива — наш компилятор выбирает тип поля только по
+статическому `type`), чекбоксы с `true-value`/`false-value` и модель-`Set`, паузу во
+время набора иероглифов. Мы взяли самое ходовое — текстовые поля, чекбоксы, radio и
+select, объектный/массивный `class`/`style`, `.stop`/`.prevent`/`.self`, клавиши и
+кнопки мыши, модификаторы значения `.lazy`/`.trim`/`.number` и опции слушателя
 `.once`/`.capture`/`.passive`. Этого хватает, чтобы собрать полноценную форму, а
 принцип у остального ровно тот же. `v-model` на собственных компонентах появится в
 главе о директивах.

@@ -85,9 +85,10 @@ hooks — they belong to later layers (7 and 3); ignore them for now.
 Why this abstraction? Because the same renderer then works anywhere. For the
 browser, the operations come from `runtime-dom` (files `nodeOps.js` and
 `patchProp.js`). For tests, an invented in-memory tree
-(`test/helpers/testHost.mjs`), where we exercise the diff without any browser. For
-the server in layer 7, there will be its own implementation. One algorithm,
-three environments. Real Vue is built exactly this way.
+(`test/helpers/testHost.mjs`), where we exercise the diff without any browser. One
+algorithm, two environments, and a third can be added without touching the diff. Real
+Vue is built the same way. (The server in layer 7 won't need a diff at all: it walks the
+VNode tree once and glues a string out of it.)
 
 ## patch: compare old and new
 
@@ -95,9 +96,10 @@ The central function is `patch(n1, n2, container, anchor)`. It compares the old
 node `n1` and the new node `n2`:
 
 - `n1 === null` — the node appeared for the first time, so we **mount** it;
-- `n1.type !== n2.type` — the nodes are incompatible (you can't turn a `div` into
-  a `span`), so we remove the old one and mount the new one from scratch;
-- otherwise — the types match, so we **update in place**: the most common and
+- the nodes differ in `type` or in `key` — we remove the old one and mount the new
+  one from scratch. You can't turn a `div` into a `span`, and a different key says
+  "this is another record, don't hand it the previous one's fields and focus";
+- otherwise we **update in place**: the most common and
   cheapest path.
 
 `anchor` is the node to insert before. It's what lets us land in the right spot
@@ -109,9 +111,10 @@ component. For an element appearing for the first time, `mountElement` runs:
 ```js
 function mountElement(vnode, container, anchor) {
   const { type, props, children } = vnode
-  const el = (vnode.el = hostCreateElement(type)) // create and remember the node
+  const el = (vnode.el = hostCreateElement(type, container)) // create and remember
   for (const key in props) {
-    if (key === 'key') continue // key is diff metadata, not a DOM attribute
+    if (key === 'key') continue   // key is diff metadata, not a DOM attribute
+    if (key === 'value') continue // value goes last, see below
     hostPatchProp(el, key, null, props[key])       // set attributes
   }
   hostInsert(el, container, anchor)                // insert into the parent FIRST
@@ -120,7 +123,8 @@ function mountElement(vnode, container, anchor) {
   } else if (Array.isArray(children)) {
     mountChildren(children, el, null)              // or children recursively
   }
-  invokeDirectives(vnode, 'mounted')               // custom directives (layer 8)
+  if ('value' in props) hostPatchProp(el, 'value', null, props.value)
+  invokeDirectives(vnode, 'mounted')               // custom directives (layer 10)
 }
 ```
 
@@ -129,8 +133,17 @@ VNode. On the next update, the new VNode inherits this `el` — that's how we re
 the existing element instead of creating a new one.
 
 The element goes into the parent *before* its children are mounted: by the time
-the `mounted` hooks of custom directives run (layer 8), the node is already
+the `mounted` hooks of custom directives run (layer 10), the node is already
 attached to the document — `el.focus()` on a detached node would be a silent no-op.
+
+`value` has its own place in line, after all attributes and children. A `<select>` can
+only take a value once its `<option>`s exist, and an `<input type="range">` clips the
+value by `min` and `max`, which must be set before it. Set `value` along with the rest,
+and the form opens on the first option instead of the saved one.
+
+The second argument of `hostCreateElement` is there for SVG. The browser creates a
+`<path>` differently from a `<div>`: images have their own namespace, and `nodeOps`
+learns about it from the parent.
 
 ## Updating in place
 
@@ -141,6 +154,19 @@ VNode, compares attributes (`patchProps`) and children (`patchChildren`).
 old props (removing ones that disappeared). The detail that's easy to forget is
 removal: if a node had a `class` and the new description doesn't, the attribute
 has to come off.
+
+Event handlers are trickier. An arrow function `onClick: () => n.value++` is new on
+every render, and swapping listeners each time is expensive. So `patchProp` attaches one
+permanent go-between (an invoker), and an update only changes whom it calls:
+
+```js
+const invoker = (event) => invoker.value(event)
+invoker.value = nextValue            // an update is just this line
+el.addEventListener(name, invoker, options)
+```
+
+Speed isn't the only reason. With a "fire once" listener (`{ once: true }`) swapping
+breaks the meaning: the fresh listener would fire again.
 
 `patchChildren` handles the "was → became" cases. Children can be text, an array,
 or empty. Most combinations are simple (became text — set the text; was text,

@@ -11,6 +11,7 @@
 //  used in Vue, React (batching) and almost any modern UI framework.
 // ============================================================================
 
+import { flushWatchJobs, hasPendingWatchJobs } from '../reactivity/index.js'
 import { handleError } from './errorHandling.js'
 
 const queue = [] // update jobs (one per component)
@@ -24,6 +25,9 @@ let flushIndex = 0
 // current synchronous code". The promise microtask runs as soon as the stack
 // empties out.
 const resolvedPromise = Promise.resolve()
+// A component whose onUpdated changes its own state every time would re-queue
+// itself forever and freeze the page. After this many runs in one flush we stop.
+const RECURSION_LIMIT = 100
 let currentFlushPromise = null
 
 // Jobs without an id (plain functions in tests, non-component work) sort last —
@@ -80,7 +84,11 @@ function queueFlush() {
 function flushJobs() {
   isFlushPending = false
   isFlushing = true
+  const runs = new Map() // job → how many times it ran in this flush
   try {
+    // Watchers first: they may change state, and rendering after them means one
+    // render with the final values instead of two.
+    flushWatchJobs()
     // Sort by ascending component id. A parent has a smaller id than its child
     // (it was created earlier), so the parent updates first. This matters: the
     // parent may remove the child, and then updating the child is no longer needed.
@@ -91,10 +99,17 @@ function flushJobs() {
       // reject the nextTick promise the whole app awaits). The error is routed
       // to onErrorCaptured / app.config.errorHandler via errorHandling.js;
       // job.i is the owning component instance (set in setupRenderEffect).
+      const job = queue[flushIndex]
+      const count = (runs.get(job) || 0) + 1
+      if (count > RECURSION_LIMIT) {
+        console.warn('[minivue] A component keeps updating itself — stopped after 100 runs.')
+        continue
+      }
+      runs.set(job, count)
       try {
-        queue[flushIndex]()
+        job()
       } catch (err) {
-        handleError(err, queue[flushIndex].i || null, 'component update')
+        handleError(err, job.i || null, 'component update')
       }
     }
   } finally {
@@ -114,6 +129,15 @@ function flushJobs() {
  * @returns {Promise} A promise that resolves once pending updates are flushed.
  */
 export function nextTick(fn) {
-  const p = currentFlushPromise || resolvedPromise
+  const p = settle()
   return fn ? p.then(fn) : p
+}
+
+// One wait is not enough: a watcher flushes in its own microtask, and what it
+// changes may schedule a render that did not exist when nextTick was called.
+// So we wait until neither queue has anything left.
+async function settle() {
+  do {
+    await (currentFlushPromise || resolvedPromise)
+  } while (isFlushPending || isFlushing || hasPendingWatchJobs())
 }

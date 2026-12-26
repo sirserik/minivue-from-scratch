@@ -14,15 +14,7 @@
 
 import { Text, Fragment, createVNode, normalizeVNode } from '../runtime-core/vnode.js'
 import { createSSRComponent, createAppContext } from '../runtime-core/component.js'
-import { normalizeClass, styleToString } from '../shared.js'
-
-// Void tags: no content and no closing tag (the full HTML void-element set —
-// a stray </source> or </wbr> would be invalid markup the browser "repairs"
-// unpredictably, breaking hydration's node-by-node walk).
-const VOID_TAGS = new Set([
-  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
-  'link', 'meta', 'param', 'source', 'track', 'wbr',
-])
+import { normalizeClass, styleToString, attrToString, VOID_TAGS } from '../shared.js'
 
 /**
  * Render a VNode tree into an HTML string.
@@ -46,6 +38,9 @@ function renderVNode(vnode, parentComponent) {
   if (typeof type === 'string') {
     return renderElement(vnode, parentComponent)
   }
+  // A Teleport's target is another part of the page, which we are not rendering.
+  // The client will mount its children during hydration.
+  if (type && type.__isTeleport) return ''
   if (typeof type === 'object' || typeof type === 'function') {
     // Component: on the server we create an instance, run setup, get the subtree
     // and serialize it recursively.
@@ -56,7 +51,12 @@ function renderVNode(vnode, parentComponent) {
     if (instance.setupState && typeof instance.setupState.then === 'function') {
       throw new Error('async setup() is not supported by this renderToString')
     }
-    return renderVNode(subTree, instance)
+    const html = renderVNode(subTree, instance)
+    // The snapshot is ready, the instance is no longer needed. Its watchers must
+    // go too: subscribed to some module-level state, they would pile up with
+    // every request until the server runs out of memory.
+    instance.scope.stop()
+    return html
   }
   return ''
 }
@@ -64,7 +64,9 @@ function renderVNode(vnode, parentComponent) {
 function renderElement(vnode, parentComponent) {
   const { type: tag, props, children } = vnode
   const open = `<${tag}${renderAttrs(props)}>`
-  if (VOID_TAGS.has(tag)) return open // <input ...> with no closing tag
+  // <input ...> with no closing tag: the browser would "repair" a stray </input>
+  // unpredictably and break hydration's node-by-node walk.
+  if (VOID_TAGS.has(tag)) return open
   return open + renderChildren(children, parentComponent) + `</${tag}>`
 }
 
@@ -101,7 +103,7 @@ function renderAttrs(props) {
       continue
     }
     const value = props[key]
-    if (value == null || value === false) continue
+    if (value == null) continue
 
     if (key === 'class') {
       const cls = normalizeClass(value)
@@ -109,10 +111,12 @@ function renderAttrs(props) {
     } else if (key === 'style') {
       const style = styleToString(value)
       if (style) out += ` style="${escapeAttr(style)}"`
-    } else if (value === true) {
-      out += ` ${key}` // boolean attribute: <input disabled>
     } else {
-      out += ` ${key}="${escapeAttr(String(value))}"`
+      // The same rules as in the browser's patchProp, otherwise the server and the
+      // client would disagree about disabled or aria-expanded.
+      const text = attrToString(key, value)
+      if (text === null) continue
+      out += text === '' ? ` ${key}` : ` ${key}="${escapeAttr(text)}"`
     }
   }
   return out

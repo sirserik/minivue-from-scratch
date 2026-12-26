@@ -11,6 +11,7 @@
 //    history.replace(path)       — replace the current one (no new history entry)
 //    history.go(delta)           — move through the history stack (back/forward)
 //    history.listen(callback)    — subscribe to URL changes; returns unlisten()
+//    history.createHref(path)    — the href for a link to this path
 //    history.destroy()           — remove window listeners (app teardown)
 //
 //  There are three implementations: a plain URL (pushState), a hash URL (#/path),
@@ -71,6 +72,7 @@ export function createWebHistory() {
     go(delta) {
       window.history.go(delta)
     },
+    createHref: (path) => path,
     listen,
     // Without this, every createWebHistory() call would leave a popstate
     // listener on window for the lifetime of the page.
@@ -125,6 +127,9 @@ export function createWebHashHistory() {
     go(delta) {
       window.history.go(delta)
     },
+    // '#/about': "open in a new tab" must lead to our page, not to the server's
+    // /about, which does not exist in this mode.
+    createHref: (path) => '#' + path,
     listen,
     destroy() {
       window.removeEventListener('hashchange', notifyIfChanged)
@@ -177,6 +182,7 @@ export function createMemoryHistory(start = '/') {
     forward() {
       this.go(1)
     },
+    createHref: (path) => path,
     listen,
     destroy: clear,
   }

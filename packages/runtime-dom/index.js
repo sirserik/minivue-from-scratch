@@ -30,7 +30,10 @@ export const hydrate = renderer.hydrate // hydrate server-rendered HTML (layer 7
  * @param {object} [rootProps] - Props passed to the root component.
  * @returns {object} App instance with mount()/unmount()/use()/etc.
  */
-export const createApp = createAppAPI(renderer.render)
+export const createApp = createAppAPI(renderer.render, (container) => {
+  // Whatever stood in the container before (a "Loading…" placeholder) goes away.
+  container.textContent = ''
+})
 
 // Re-export the entire user-facing API from the core — one import for all of it.
 // createRenderer is exposed too, for building custom renderers (canvas, test
@@ -38,6 +41,7 @@ export const createApp = createAppAPI(renderer.render)
 export {
   h,
   createVNode,
+  cloneVNode,
   Text,
   Fragment,
   createRenderer,

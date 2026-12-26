@@ -17,6 +17,8 @@
 //  later, deep inside the generated JavaScript.
 // ============================================================================
 
+import { VOID_TAGS } from '../shared.js'
+
 // AST node types.
 export const NodeTypes = {
   ELEMENT: 'Element', // <div>...</div>
@@ -85,18 +87,23 @@ function parseChildren(context) {
 // usually indented for the HUMAN reading it — those newlines and indents are
 // formatting, not content. But a single space between inline elements
 // ("<b>a</b> <b>b</b>") IS content: dropping it would glue the words together.
-// Rule: a whitespace-only text node that contains a newline came from code
-// formatting → drop it; one without a newline is deliberate → keep one space.
+// Rule: whitespace at the edges and whitespace with a newline between two TAGS is
+// formatting → drop it; anything else → keep one space. In particular
+//   {{ firstName }}
+//   {{ lastName }}
+// has text on both sides of the newline: glued together it would read "JohnSmith".
 function condenseWhitespace(nodes) {
+  const isBlank = (node) => node.type === NodeTypes.TEXT && node.content.trim() === ''
   const out = []
-  for (const node of nodes) {
-    if (node.type === NodeTypes.TEXT && node.content.trim() === '') {
-      if (node.content.includes('\n')) continue // formatting — drop
-      out.push({ ...node, content: ' ' }) // deliberate space — keep as ' '
-    } else {
-      out.push(node)
-    }
-  }
+  nodes.forEach((node, i) => {
+    if (!isBlank(node)) return out.push(node)
+    const prev = out[out.length - 1]
+    const next = nodes.slice(i + 1).find((n) => !isBlank(n))
+    if (!prev || !next || isBlank(prev)) return // an edge, or a second space in a row
+    const betweenTags = prev.type === NodeTypes.ELEMENT && next.type === NodeTypes.ELEMENT
+    if (betweenTags && node.content.includes('\n')) return
+    out.push({ ...node, content: ' ' })
+  })
   return out
 }
 
@@ -138,7 +145,7 @@ function parseElement(context) {
   let isSelfClosing = context.source.startsWith('/>')
   advanceBy(context, isSelfClosing ? 2 : 1) // consume '/>' or '>'
 
-  if (isSelfClosing || isVoidTag(tag)) {
+  if (isSelfClosing || VOID_TAGS.has(tag)) {
     return { type: NodeTypes.ELEMENT, tag, props, children: [] }
   }
 
@@ -158,11 +165,6 @@ function parseElement(context) {
   advanceBy(context, closeMatch[0].length)
 
   return { type: NodeTypes.ELEMENT, tag, props, children }
-}
-
-// Tags that per HTML have no content and no closing tag.
-function isVoidTag(tag) {
-  return ['br', 'hr', 'img', 'input', 'meta', 'link'].includes(tag)
 }
 
 // --- attributes and directives ---------------------------------------------
@@ -270,6 +272,20 @@ const NAMED_ENTITIES = {
   quot: '"',
   apos: "'",
   nbsp: '\u00a0', // non-breaking space
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  laquo: '«',
+  raquo: '»',
+  times: '×',
+  middot: '·',
+  bull: '•',
+  deg: '°',
+  larr: '←',
+  rarr: '→',
 }
 
 function decodeEntities(text) {
@@ -278,6 +294,7 @@ function decodeEntities(text) {
     if (hex) return String.fromCodePoint(parseInt(hex, 16))
     if (dec) return String.fromCodePoint(parseInt(dec, 10))
     // Unknown named entity — leave it as written rather than guessing.
-    return name in NAMED_ENTITIES ? NAMED_ENTITIES[name] : full
+    // (Object.hasOwn, not `in`: '&constructor;' would find Object's own constructor.)
+    return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : full
   })
 }

@@ -51,7 +51,9 @@ const Counter = {
 ```js
 let setupResult
 try {
-  setupResult = instance.scope.run(() => setup(instance.props, setupContext))
+  setupResult = untracked(() =>
+    instance.scope.run(() => setup(instance.props, setupContext)),
+  )
 } catch (err) {
   handleError(err, instance, 'setup function') // пользовательский код может упасть
 } finally {
@@ -65,13 +67,17 @@ if (typeof setupResult === 'function') {
 }
 ```
 
-Здесь две детали. `setup` выполняется внутри *effect-scope* инстанса: каждый watcher
+Здесь три детали. `setup` выполняется внутри *effect-scope* инстанса: каждый watcher
 и computed, созданный в нём, попадает в `instance.scope`, и при размонтировании все
 они остановятся одним вызовом. И раз `setup` — пользовательский код, его падение не
 срывает монтирование: `handleError` ведёт ошибку по цепочке `onErrorCaptured` к
 `app.config.errorHandler` (см. `errorHandling.js` и раздел о жизненном цикле ниже).
+Третья — обёртка `untracked` из слоя 1. Дочерний `setup` выполняется, пока рисуется
+родитель, то есть внутри родительского render-эффекта. Без обёртки всё, что ребёнок
+прочитал в `setup`, стало бы зависимостью родителя, и тот перерисовывался бы из-за
+чужих данных.
 
-Обратите внимание на `proxyRefs` из слоя 1. Он оборачивает возвращённый объект так,
+Обрати внимание на `proxyRefs` из слоя 1. Он оборачивает возвращённый объект так,
 что `.value` у ref'ов разворачивается автоматически. Поэтому в `render` пишут
 `ctx.count`, а не `ctx.count.value` — это работа `proxyRefs`.
 
@@ -106,7 +112,8 @@ const componentUpdateFn = () => {
     const nextTree = renderComponentRoot(instance)
     const prevTree = instance.subTree
     instance.subTree = nextTree
-    patch(prevTree, nextTree, container, anchor) // потом — diff со старым деревом
+    const current = options.parentNode(getFirstHostNode(prevTree)) || container
+    patch(prevTree, nextTree, current, null) // потом — diff со старым деревом
     instance.vnode.el = nextTree.el
     pendingPostHooks = instance.u // onUpdated
   }
@@ -133,7 +140,9 @@ update() // первый запуск = монтирование
 diff из слоя 2 вносит минимальную правку. Так реактивность отвечает на вопрос
 «когда перерисовать», а рендерер — «как перерисовать дёшево».
 
-На трёх деталях стоит задержаться. Проверка `isUnmounted` — последний рубеж: если
+Есть четыре важные детали. Контейнер при обновлении мы спрашиваем у самого DOM:
+тот, в который компонент когда-то монтировали, мог устареть, потому что `KeepAlive` и
+`Teleport` (слой 11) переносят живые компоненты. Проверка `isUnmounted` — последний рубеж: если
 обновление встало в очередь в том же тике, в котором родитель убрал компонент, оно
 не должно трогать DOM. Эффект создаётся внутри `instance.scope`, поэтому
 размонтирование останавливает его вместе со всеми watcher'ами из `setup` одним
@@ -179,9 +188,17 @@ function queueFlush() {
 в render, не отменяет остальные обновления тика — ошибка уходит по цепочке
 `onErrorCaptured` из `errorHandling.js`.
 
+Перед этим `flushJobs` разбирает очередь наблюдателей (`flushWatchJobs` из слоя 1).
+`watch` часто сам меняет состояние, и если отрисовать до него, рисовать придётся
+дважды. А компонент, который обновляет сам себя без остановки, после ста запусков
+за один разбор получает предупреждение и пропускается.
+
 Отсюда же берётся `nextTick`. Раз обновление DOM отложено, иногда нужно дождаться
 его — например, чтобы измерить уже обновлённый элемент. `await nextTick()` возвращает
-управление после того, как очередь разобрана и DOM актуален.
+управление после того, как очередь разобрана и DOM актуален. Одного ожидания мало:
+наблюдатель срабатывает в своей микрозадаче и может запланировать отрисовку, которой в
+момент вызова `nextTick` ещё не было. Поэтому `nextTick` ждёт в цикле, пока не опустеют
+обе очереди.
 
 ### Грабля: задача, ставящая в очередь саму себя
 
@@ -203,27 +220,41 @@ Number, default: 1, required: false } }` (голый конструктор, `st
 (например, `class`, повешенный снаружи) — в `attrs`.
 
 ```js
+// resolveProps: разложить переданное на props и attrs
 for (const key in raw) {
   if (key === 'key') continue
-  if (options.has(key)) props[key] = raw[key]  // объявленный prop
-  else attrs[key] = raw[key]                    // «сквозной» атрибут
+  // user-name в шаблоне и userName в объявлении — один и тот же prop
+  const name = options.has(key) ? key : camelize(key)
+  if (options.has(name)) props[name] = raw[key]                 // объявленный prop
+  else if (!instance.emitKeys.has(key)) attrs[key] = raw[key]   // «сквозной» атрибут
 }
-// Object-syntax extras: defaults for absent props, required/type warnings.
+// Каждый объявленный prop получает ключ, даже если его не передали.
 for (const [key, opt] of options) {
-  if (key in props) {
-    validatePropType(key, props[key], opt)
+  const isAbsent = !(key in props)
+  if (props[key] === undefined && 'default' in opt) {
+    props[key] = resolvePropDefault(instance, key, opt)
   } else {
-    if (opt.required) console.warn(`[minivue] Missing required prop: "${key}"`)
-    if ('default' in opt) props[key] = resolvePropDefault(opt)
+    props[key] = castBoolean(key, props[key], isAbsent, opt)
   }
+  if (isAbsent && opt.required) console.warn(`[minivue] Missing required prop: "${key}"`)
+  if (!isAbsent) validatePropType(key, props[key], opt)
 }
-instance.props = reactive(props) // делаем props реактивными
+// … и в initProps:
+instance.props = shallowReactive(props) // реактивные, но только на верхнем уровне
 ```
+
+`castBoolean` повторяет поведение HTML. В `<Modal closable>` шаблон передаёт пустую
+строку, но для prop с типом `Boolean` это означает `true`, а отсутствие — `false`.
+
+`shallowReactive` здесь потому, что значения принадлежат родителю и должны дойти такими,
+какими он их отдал. С глубоким `reactive` ребёнок получал бы не сам объект, а обёртку, и
+сравнение `props.item === selected` давало бы `false` для одного и того же товара.
 
 Объектная форма проверяется по-девелоперски: неправильный тип или отсутствующий
 `required`-prop даёт `console.warn`, но никогда не исключение. Дефолт-объект или
 массив обязан быть функцией-фабрикой (`resolvePropDefault` её вызывает) — иначе все
-инстансы делили бы один изменяемый объект.
+инстансы делили бы один изменяемый объект. Фабрика вызывается один раз на инстанс:
+новый массив при каждой отрисовке родителя зря будил бы наблюдателей ребёнка.
 
 `props` — реактивные, и это важно. Когда родитель перерисуется и передаст новое
 значение, `updateComponent` вызовет `updateProps`, тот запишет новое значение в
@@ -249,6 +280,7 @@ function emit(instance, event, ...args) {
   // сначала точное имя, потом camelCase-форма ('value-change' → onValueChange)
   const handler = props[toHandlerKey(event)] || props[toHandlerKey(camelize(event))]
   if (handler) callWithErrorHandling(handler, instance, `"${event}" event handler`, args)
+  // … то же для onCloseOnce (@close.once), но не больше одного раза …
 }
 ```
 
@@ -259,6 +291,11 @@ Vue: kebab-case событие (`emit('value-change')`, стиль шаблон�
 равно находит `onValueChange`, а обработчик выполняется через
 `callWithErrorHandling` — упавший обработчик родителя уходит по цепочке ошибок, а
 не раскручивает стек через `render` ребёнка, вызвавшего `emit`.
+
+События, как и props, лучше объявлять: `emits: ['click']`. Возьмём кнопку, которая сама
+зовёт `emit('click')`. Родитель повесил `onClick`, но в `props` его нет — значит, это
+`attrs`, и он уедет на корневой `<button>`. Один клик сработает дважды: от браузера и от
+`emit`. Объявленное в `emits` событие (`instance.emitKeys`) в `attrs` не попадает.
 
 ## slots: разметка снаружи
 
@@ -282,7 +319,10 @@ const Card = {
 ```
 
 Слот — это функция (а не готовый VNode), чтобы содержимое вычислялось в нужный
-момент отрисовки, а не один раз навсегда.
+момент отрисовки, а не один раз навсегда. Если дети переданы готовым массивом, vnode в
+нём одни и те же, и вывести слот в двух местах напрямую нельзя: `vnode.el` может
+помнить только один настоящий узел. Поэтому рендерер, встретив уже смонтированный
+vnode на новом месте, делает его копию (`cloneVNode`).
 
 ## provide / inject: сквозь этажи
 
@@ -300,13 +340,13 @@ const Card = {
 
 Компонент проходит стадии: создан → смонтирован → обновляется → размонтирован. На
 каждую можно повесить свой код хуками `onMounted`, `onUpdated`, `onUnmounted` и
-другими. Хук просто добавляет вашу функцию в список у текущего инстанса, а рендерер,
+другими. Хук просто добавляет твою функцию в список у текущего инстанса, а рендерер,
 дойдя до стадии, вызывает весь список. `onMounted` удобен для запроса данных с
 сервера (элемент уже на странице), `onUnmounted` — для уборки (снять таймер,
 отписаться).
 
 Кроме них есть `onActivated`/`onDeactivated` — они срабатывают, когда `KeepAlive`
-(слой 11) прячет компонент вместо разрушения, — и `onErrorCaptured`, превращающий
+(слой 11) показывает и прячет компонент вместо разрушения, — и `onErrorCaptured`, превращающий
 компонент в границу ошибок: ошибка из `setup`, `render`, хуков или обработчиков
 потомка поднимается по цепочке `onErrorCaptured`-хуков (вернуть `false` — остановить
 её), затем попадает в `app.config.errorHandler`, затем в `console.error` — весь
@@ -337,6 +377,24 @@ vnode. Без этой строки пересортированный спис�
 сетки товаров) падает с `insertBefore ... is not of type Node`: у перемещаемого
 vnode ещё нет `el`. Обычные элементы сюда не попадают — их `el` проставляется во
 время patch, — поэтому баг всплывает только на keyed-списке *компонентов*.
+
+У этой грабли было продолжение. Если компонент внутри компонента сменил корневой
+элемент (`v-if` на `v-else`), новый `el` узнаёт только он сам, а у внешнего vnode
+остаётся ссылка на удалённый узел. Поэтому первый узел соседа рендерер теперь не берёт
+из `vnode.el`, а спрашивает у поддерева: `getFirstHostNode` спускается по `subTree` до
+настоящего элемента.
+
+## Функциональные компоненты
+
+Если состояние не нужно, компонентом может быть просто функция:
+
+```js
+const Price = (props) => h('b', null, props.value + ' тг')
+h(Price, { value: 4990 })
+```
+
+Она получает `props` и объект `{ attrs, slots, emit }` и возвращает VNode. Инстанс и
+render-эффект у неё есть, как у всех, нет только `setup`.
 
 ## Проверяем себя
 

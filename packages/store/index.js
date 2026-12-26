@@ -12,7 +12,14 @@
 // ============================================================================
 
 import { inject, getCurrentInstance } from '../runtime-core/index.js'
-import { reactive, computed, watch, proxyRefs, toRef } from '../reactivity/index.js'
+import {
+  reactive,
+  computed,
+  watch,
+  proxyRefs,
+  toRef,
+  effectScope,
+} from '../reactivity/index.js'
 
 // Key for inject and the "active" Pinia container (in case it's used outside setup).
 // ⚠ activePinia is a MODULE-LEVEL global — one per Node process. On a server
@@ -44,6 +51,10 @@ export function createPinia() {
   const pinia = {
     _stores: new Map(), // id → ready store (created once, lazily)
     _plugins: [], // extensions (see use below)
+    // The stores' own effect scope. A store is created by the first component that
+    // asks for it, but must outlive it: collected into the component's scope, the
+    // getters would be stopped on its unmount and freeze for everybody else.
+    _scope: effectScope(),
     state: reactive({}), // shared state: state[id] = state of store id
 
     // Register a store plugin. The plugin receives { store, pinia, id } and can
@@ -106,7 +117,7 @@ export function defineStore(id, setupOrOptions) {
       throw new Error('Pinia is not installed: call app.use(createPinia())')
     }
     if (!pinia._stores.has(id)) {
-      createStore(id, setupOrOptions, pinia)
+      pinia._scope.run(() => createStore(id, setupOrOptions, pinia))
     }
     return pinia._stores.get(id)
   }
@@ -155,6 +166,16 @@ function createStore(id, setupOrOptions, pinia) {
   return store
 }
 
+// Deep merge for $patch: { user: { name: 'Al' } } changes the name and leaves the
+// user's other fields alone. Arrays are replaced as a whole, like in Pinia.
+const isPlainObject = (v) => Object.prototype.toString.call(v) === '[object Object]'
+function mergeState(target, patch) {
+  for (const key of Object.keys(patch)) {
+    if (isPlainObject(target[key]) && isPlainObject(patch[key])) mergeState(target[key], patch[key])
+    else target[key] = patch[key]
+  }
+}
+
 // Attach the utility methods that start with $ (as in Pinia).
 function addStoreApi(store, id, pinia, options) {
   const stateTarget = pinia.state[id] || store // options → reactive state, setup → the store itself
@@ -170,7 +191,7 @@ function addStoreApi(store, id, pinia, options) {
   store.$patch = (partialOrFn) => {
     mutationType = typeof partialOrFn === 'function' ? 'patch function' : 'patch object'
     if (typeof partialOrFn === 'function') partialOrFn(stateTarget)
-    else Object.assign(stateTarget, partialOrFn)
+    else mergeState(stateTarget, partialOrFn)
     // The watch jobs these mutations queued flush on the next microtask (watch
     // batches with flush: 'pre'); this microtask is queued AFTER that flush,
     // so subscribers see the patch label, and later mutations report 'direct'.

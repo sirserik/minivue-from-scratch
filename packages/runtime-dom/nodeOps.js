@@ -8,14 +8,23 @@
 //  tests and on the server (SSR).
 // ============================================================================
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
 /**
  * Browser DOM node operations passed to the platform-agnostic renderer.
  * @type {object}
  */
 export const nodeOps = {
-  // Create an element from a tag name: 'div' → <div>.
-  createElement(tag) {
-    return document.createElement(tag)
+  // Create an element from a tag name: 'div' → <div>. SVG tags live in their own
+  // namespace: made with plain createElement they get into the page but draw
+  // nothing. So <svg> and everything inside it is created with createElementNS
+  // (except the content of <foreignObject> — that is ordinary HTML again).
+  createElement(tag, parent) {
+    const insideSvg =
+      parent && parent.namespaceURI === SVG_NS && parent.tagName !== 'foreignObject'
+    return tag === 'svg' || insideSvg
+      ? document.createElementNS(SVG_NS, tag)
+      : document.createElement(tag)
   },
 
   // Create a text node.

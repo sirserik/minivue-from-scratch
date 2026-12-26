@@ -66,10 +66,10 @@ field type, because fields differ:
 // Both may be present at once: trim first, then convert (like Vue).
 let valueExpr = `$event.target.${field}`
 if (mods.includes('trim')) valueExpr = `${valueExpr}.trim()`
-if (mods.includes('number')) valueExpr = `Number(${valueExpr})`
+if (mods.includes('number') || type === 'number') valueExpr = `_n(${valueExpr})`
 
 directives.binds.push({ arg: prop, exp })
-directives.ons.push({ event, exp: `${exp} = ${valueExpr}`, modifiers: [] })
+listen(event, `${exp} = ${valueExpr}`) // put our handler FIRST in the list
 ```
 
 From there it goes down the normal props-generation path — no special node. The
@@ -78,6 +78,26 @@ value read from the event, and `.lazy` (just above this excerpt) swaps the event
 for `change` — sync on blur/Enter instead of every keystroke. The "input updates
 state" test checks both sides: that state shows up in the field, and that input
 changes it.
+
+The `_n` helper is `parseFloat` that returns the original text when there's no number in
+it. A plain `Number` lets us down here: `Number('')` is `0`, so erasing the number in a
+field put a zero there. With `type="number"` you don't need the modifier, such a field
+holds a number anyway.
+
+`listen` puts our handler first. A field often has its own `@input` as well, a validity
+check for instance, and by the time it runs the model must already hold the new value.
+
+A separate case is a group of checkboxes sharing one array model:
+
+```html
+<input type="checkbox" value="red" v-model="colors" />
+<input type="checkbox" value="blue" v-model="colors" />
+```
+
+Each one is checked if its `value` is in the array, and a click adds or removes it. Whether
+the model is an array or a plain `true/false`, the compiler can't know, it only becomes
+clear at run time. So it inserts calls to two helpers, `_checked` and `_toggle`, and they
+look at the model.
 
 A subtlety on the runtime side: for `value` and `checked`, `patchProp` writes to
 the element property (`el.value`, `el.checked`), not the attribute. The attribute
@@ -101,32 +121,50 @@ The compiler parses `@submit.prevent` into an event plus a list of modifiers
 
 ```js
 function genHandler(on) {
-  const exp = on.exp
-  // Listener options (.once/.capture/.passive) live in the prop name, not in
-  // the handler body — ignore them here.
+  const exp = on.exp.trim()
+  // .once/.capture/.passive live in the prop name, not in the handler body
   const mods = (on.modifiers || []).filter((m) => !OPTION_MODS.includes(m))
-  const isMethodPath = /^[A-Za-z_$][\w$.]*$/.test(exp.trim())
+  const isPath = PATH_RE.test(exp)
+  const isFunction = isPath || FUNCTION_RE.test(exp)
 
-  // No modifiers — same as before (short code, backwards compatible).
-  if (mods.length === 0) {
-    return isMethodPath ? `(${exp})` : `$event => (${exp})`
+  // … no modifiers — the short form from layer 4 …
+
+  // With modifiers — an arrow function that starts with the checks.
+  const guards = genGuards(on.event, mods)
+  const call = isPath ? `${exp}($event)` : isFunction ? `(${exp})($event)` : exp
+  return `$event => { ${guards} ${call} }`
+}
+
+function genGuards(event, mods) {
+  const isKeyboard = /^key(?:up|down|press)$/.test(event)
+  const keys = []
+  let code = ''
+  for (const m of mods) {
+    if (m === 'stop') code += '$event.stopPropagation();'
+    else if (m === 'prevent') code += '$event.preventDefault();'
+    else if (m === 'self') code += 'if($event.target!==$event.currentTarget)return;'
+    else if (SYSTEM_MODS.includes(m)) code += `if(!$event.${m}Key)return;` // ctrl, shift…
+    // … .exact and the mouse buttons .left/.middle/.right …
+    else keys.push(m) // the rest are key names
   }
-
-  // With modifiers — wrap in an arrow function with the checks.
-  const guards = []
-  const keyMods = mods.filter((m) => KEY_MODS.includes(m))
-  if (keyMods.length) guards.push(`if(!_key($event,${JSON.stringify(keyMods)}))return;`)
-  if (mods.includes('stop')) guards.push('$event.stopPropagation();')
-  if (mods.includes('prevent')) guards.push('$event.preventDefault();')
-  if (mods.includes('self')) guards.push('if($event.target!==$event.currentTarget)return;')
-
-  const call = isMethodPath ? `${exp}($event)` : `(${exp})`
-  return `$event => { ${guards.join('')} ${call} }`
+  // The key check goes first: for other keys nothing at all should happen.
+  return isKeyboard && keys.length
+    ? `if(!_key($event,${JSON.stringify(keys)}))return;${code}`
+    : code
 }
 ```
 
+The checks go in the order you wrote the modifiers, and the order matters.
+`@click.self.stop` first looks whether the click is its own and stops only those.
+`@click.stop.self` stops everybody's.
+
+There may be nothing after the modifiers: `@submit.prevent` without a value is a handler
+made of checks alone.
+
 Key modifiers (`.enter`, `.esc`, `.up`, and others) are checked through the `_key`
-helper, which maps a modifier name to an `event.key` value (`enter` → `'Enter'`).
+helper, which maps a modifier name to an `event.key` value (`enter` → `'Enter'`). Names
+that aren't in the table are compared with `event.key` itself, so `.s`, `.f1` and
+`.page-down` work as well.
 The tests check both the generated code and the behavior: `@click.prevent` really
 does call `preventDefault`, and `@keyup.enter` fires only on Enter.
 
@@ -138,17 +176,28 @@ listener options. That is why `genHandler` filters them out (`OPTION_MODS`) befo
 building its guards.
 
 The "no modifiers" path stays as it was — a short reference `(inc)` or
-`$event => (count++)`. That way the old code and tests from layer 4 keep working
-unchanged, and the wrapper appears only where there actually are modifiers.
+`$event => (count++)`. The wrapper appears only where there are modifiers.
+
+### A gotcha: two handlers of one event
+
+```html
+<input @keydown.enter="save" @keydown.esc="cancel" />
+```
+
+In the markup these are two attributes, but in `props` they're one key, `onKeydown`. The
+first version wrote it into the object twice, and of two equal keys JavaScript keeps the
+last: Esc worked, Enter was silent. `v-model` next to your own `@input` had the same
+trouble. Now `genProps` groups handlers by event name, and if there are several, hands them
+to the `_mh` helper (`mergeHandlers`), which makes one function out of them.
 
 ## What we simplified
 
-Real Vue supports more: multiple models on one component (`v-model:title` — a model
-with an argument), `v-model` on a multiple `select`, a dynamic `:type` (it needs a
+Real Vue supports more: `v-model` on a multiple `select`, a dynamic `:type` (it needs a
 runtime directive — our compiler picks the field type only from a static `type`),
-system key modifiers (`.ctrl`, `.shift`, `.exact`) and mouse buttons. We took the
-most common cases — text fields, checkbox, radio and select, object/array
-`class`/`style`, `.stop`/`.prevent`/`.self` and keys, the value modifiers
+checkboxes with `true-value`/`false-value` and a `Set` as the model, a pause while an
+East Asian character is being composed. We took the most common cases — text fields,
+checkboxes, radio and select, object/array `class`/`style`, `.stop`/`.prevent`/`.self`,
+keys and mouse buttons, the value modifiers
 `.lazy`/`.trim`/`.number`, and the listener options `.once`/`.capture`/`.passive`.
 That's enough to build a full-fledged form, and the principle behind the rest is
 exactly the same. `v-model` on your own components arrives in the directives

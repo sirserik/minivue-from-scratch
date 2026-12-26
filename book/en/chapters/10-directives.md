@@ -34,7 +34,7 @@ and wraps the element in a `_wd` (withDirectives) call, passing a tuple of
 
 ```js
 // <div v-focus></div> compiles to:
-_wd(h("div", null, null), [[_dir("focus"), void 0, void 0, {}]])
+_wd(_h("div", null, null), [[_dir("focus"), void 0, void 0, {}]])
 ```
 
 `_dir` (`resolveDirective`) finds the directive by name — first in the component's local
@@ -51,7 +51,7 @@ function invokeDirectives(vnode, name) {
   if (!dirs) return
   for (const binding of dirs) {
     const hook = binding.dir && binding.dir[name]
-    if (hook) hook(vnode.el, binding, vnode)
+    if (hook) untracked(() => hook(vnode.el, binding, vnode))
   }
 }
 ```
@@ -59,6 +59,14 @@ function invokeDirectives(vnode, name) {
 Directives are just extra calls at the same points in the element's lifecycle
 where the renderer was already doing work. The "mounted/updated/unmounted" test
 checks all three moments and that `binding` is correct.
+
+A hook runs in the middle of a render, inside the component's render effect, hence
+`untracked`. Without it a directive that measured the element and wrote its width into state
+wouldn't cause a new render: an effect doesn't wake itself (layer 1).
+
+A directive can sit on a component too: `<BaseInput v-focus />`. A component has no element
+of its own, so `renderComponentRoot` hands the directive to its root element, the same way
+it does with `attrs`.
 
 ## Dynamic components
 
@@ -75,7 +83,7 @@ through the `_cd` helper instead of a string tag:
 
 ```js
 const _cd = (is) => (typeof is === 'string' ? resolveComponent(is) : is)
-// <component :is="cur"> → h(_cd(cur), null, [...])
+// <component :is="cur"> → _h(_cd(cur), null, [...])
 ```
 
 If `is` is a string, `_cd` finds the component by name; if it's an object, it uses it
@@ -113,16 +121,19 @@ const MoneyInput = {
 }
 ```
 
-The parent and the component bind two-way while staying honest: data flows
+The parent and the component are bound both ways, but the rules hold: data flows
 down through the prop, changes bubble up through the event. The "v-model on a
 component" test checks the full loop: typing into the child field updates the parent's state.
+
+A component may have several fields, so a model can have a name. `v-model:title="t"` expands
+into `:title` and `@update:title`, and one component can carry both `v-model:title` and
+`v-model:text`.
 
 ## What we simplified
 
 Real Vue supports more nuance: the directive hooks `created`/`beforeMount`/
-`beforeUpdate`, directives on components, the shorthand form (a function = mounted +
-updated), multiple `v-model` with an argument (`v-model:title`), `keep-alive` for
-dynamic components (the next chapter). We took the essentials — full-featured hooks
+`beforeUpdate` and the shorthand form (a function = mounted + updated). `KeepAlive` for
+dynamic components comes in the next chapter. We took the essentials — full-featured hooks
 for element directives, `<component :is>` for objects and names, `v-model` on a component
 — which is enough for the vast majority of tasks.
 

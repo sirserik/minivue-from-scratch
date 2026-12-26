@@ -2,7 +2,7 @@
 // For the browser "build", see packages/runtime-dom/index.js.
 
 // Virtual DOM
-export { h, createVNode, isVNode, normalizeVNode, withDirectives, Text, Fragment } from './vnode.js'
+export { h, createVNode, cloneVNode, isVNode, normalizeVNode, withDirectives, Text, Fragment } from './vnode.js'
 
 // Renderer
 export { createRenderer } from './renderer.js'

@@ -19,7 +19,7 @@ The compiler works in three passes, and this is the classic scheme of any compil
 2. **Transformation**: turn raw attributes into meaningful directives (`v-if`,
    `v-for`, `:bind`, `@on`). We fold this step into generation for simplicity.
 3. **Generation** (`compile.js`): walk the tree and build a string of code
-   `h('p', null, [_s(msg)])`, then turn that string into a real function.
+   `_h('p', null, [_s(msg)])`, then turn that string into a real function.
 
 The output is a function indistinguishable from one you'd write by hand. The runtime
 from layers 1–3 knows nothing about the compiler: it doesn't care where the render
@@ -72,9 +72,10 @@ until it hits the closing `</tag>`. That's how a tree grows out of a flat string
 
 Two chores hide at the edges of the loop. Comments `<!-- -->` are recognized and
 skipped — they produce no node at all. And `condenseWhitespace` cleans up at the
-end: a whitespace-only text node with a newline in it is code formatting and gets
-dropped, while a deliberate space between inline elements survives as a single
-`' '`. Text and attribute values also decode HTML entities (`&amp;` → `&`) — our
+end: spaces at the edge of an element and spaces with a newline between two tags are code
+formatting and get dropped, everything else shrinks to a single `' '`. The distinction
+takes care: `{{ firstName }}` and `{{ lastName }}` on neighbouring lines are separated by
+a newline too, but here it's needed, or the screen will say "JohnSmith". Text and attribute values also decode HTML entities (`&amp;` → `&`) — our
 templates never pass through the browser's parser, so nobody else would do it.
 
 Nodes come in three types: `Element` (a tag with attributes and children), `Text`
@@ -108,10 +109,11 @@ function genNode(node) {
 
 Text becomes a string literal (`JSON.stringify` escapes quotes along the way). The
 insertion `{{ msg }}` becomes `_s(msg)` — a call to the helper `_s`, which coerces
-the value to a string. An element becomes `h('tag', props, children)`, where `props`
-and `children` are generated recursively from the attributes and nested nodes.
+the value to a string (objects and arrays are shown as JSON). An element becomes
+`_h('tag', props, children)`, where `_h` is our function `h`. Its `props` and `children`
+are generated recursively from the attributes and nested nodes.
 
-For `<div>hello</div>` you get exactly `h("div", null, ["hello"])` — what you'd write
+For `<div>hello</div>` you get exactly `_h("div", null, ["hello"])` — what you'd write
 yourself. You can confirm this in the test `codegen: element with text`, or right in
 the demo, where the generated code for the app's template is shown under the app.
 
@@ -133,16 +135,25 @@ wrapped, otherwise `count++` runs once at generation time rather than on click:
 
 ```js
 function genHandler(on) {
-  const exp = on.exp
+  const exp = on.exp.trim()
   // ...
-  const isMethodPath = /^[A-Za-z_$][\w$.]*$/.test(exp.trim())
+  const isPath = PATH_RE.test(exp)                      // inc, cart.add, fns[0]
+  const isFunction = isPath || FUNCTION_RE.test(exp)    // () => remove(id)
 
   if (mods.length === 0) {
-    return isMethodPath ? `(${exp})` : `$event => (${exp})`
+    if (isFunction) return `(${exp})`
+    return exp.includes(';') || !exp ? `$event => { ${exp} }` : `$event => (${exp})`
   }
   // ... event modifiers (@click.stop) — that story comes in the forms chapter
 }
 ```
+
+There are three cases. A reference to a function and a function written right in the
+template (`@click="() => remove(id)"`) go in as they are. A single expression is wrapped
+in `$event => (...)`. Several actions separated by semicolons (`a = 1; b = 2`) don't fit in
+parentheses, they need a `{ ... }` body. The first version knew only references and
+expressions, so an arrow function got wrapped once more: a click created it, but nobody
+called it.
 
 `v-if` and `v-for` are «structural» directives: they control whether nodes appear at
 all, not their attributes. `v-for="item in list"` wraps the node in the helper `_l`
@@ -150,7 +161,7 @@ all, not their attributes. `v-for="item in list"` wraps the node in the helper `
 
 ```js
 // <li v-for="item in items">{{ item }}</li>  turns into:
-h(Fragment, null, [..._l(items, (item) => h("li", null, [_s(item)]))])
+_h(_Fragment, null, [..._l(items, (item) => _h("li", null, [_s(item)]))])
 ```
 
 An array is not a vnode, and `render` must return exactly one — so when `v-for`
@@ -164,7 +175,7 @@ ternary operator:
 
 ```js
 // <span v-if="ok">yes</span><span v-else>no</span>  →
-(ok) ? h("span", null, ["yes"]) : h("span", null, ["no"])
+(ok) ? _h("span", null, ["yes"]) : _h("span", null, ["no"])
 ```
 
 With no `v-else`, the branch becomes `: null`, meaning «render nothing».
@@ -172,25 +183,27 @@ With no `v-else`, the branch becomes `: null`, meaning «render nothing».
 ## From string to function: with(ctx)
 
 The final trick is turning the generated string into a real function. Here a question
-comes up: in the code `h("p", null, [_s(msg)])`, where does `msg` come from? It has to
+comes up: in the code `_h("p", null, [_s(msg)])`, where does `msg` come from? It has to
 come from the component's state, from `ctx`. Dragging `ctx.` in front of every name in
 the generator is a chore. Instead, we wrap the body in `with(ctx)`:
 
 ```js
 factory = new Function(
-  'h',
-  'Fragment',
+  '_h',
+  '_Fragment',
   '_s',
   '_l',
-  // ... plus the helpers of later chapters: _c, _key, _cd, _wd, _dir, _m, _th
+  // ... plus the helpers of later chapters: _n, _c, _key, _cd, _wd, _dir, _m, _mh, _th ...
   `return function render(ctx){ with(ctx){ return ${code} } }`,
 )
 ```
 
 `with(ctx)` forces every name inside to be looked up in `ctx` first. So `msg` resolves
 as `ctx.msg`, and `count` as `ctx.count`, without a single `ctx.` in the code. The
-helpers — `h`, `_s`, `_l` and, as the engine grows, seven more — come in as parameters
-of the outer factory function, bypassing `ctx`. One more real-world touch: the
+helpers — `_h`, `_s`, `_l` and others that appear as the engine grows — come in as
+parameters of the outer factory function, bypassing `ctx`. The underscore in `_h` isn't
+decoration: the template's own names live in the same scope, and a clock with `h`, `m` and
+`s` in its state (or a `v-for="h in hours"`) would replace our function `h`. One more real-world touch: the
 `new Function` call is wrapped in `try/catch` — a syntax error here means a broken
 expression *from the template* (say, `@click="count +"`), so the rethrown error
 quotes the generated code instead of pointing nowhere.
@@ -220,8 +233,10 @@ thousand times.
 ## What we simplified
 
 Vue's real compiler does far more: static analysis and hoisting of unchanging nodes,
-patch flags to speed up diffing, handler caching, slots, compilation in a separate
-build step. (`v-model` and event modifiers like `@click.stop`, still missing here,
+patch flags to speed up diffing, handler caching, compilation in a separate build step.
+Some of the template language is missing altogether: `<slot>`, `<template>` and `v-slot`
+are met with a clear compile error (slots work through `render` and `h`), while `v-show`,
+`v-html` and `v-once` aren't implemented. (`v-model` and event modifiers like `@click.stop`, still missing here,
 will be added in the forms chapter.) One shortcut is architectural: `compile.js`
 imports `h` and `Fragment` straight from runtime-core — a layer inversion compared
 to real Vue, where the compiler emits code that only *names* its helpers and the

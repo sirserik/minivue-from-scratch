@@ -30,6 +30,7 @@ export function createPinia() {
   const pinia = {
     _stores: new Map(), // id → ready store (created once, lazily)
     _plugins: [], // extensions (see use below)
+    _scope: effectScope(), // computeds and watchers of all stores live here
     state: reactive({}), // shared state: state[id] = state of store id
 
     use(plugin) {
@@ -85,7 +86,7 @@ function useStore() {
   const pinia = getActivePinia()
   // …
   if (!pinia._stores.has(id)) {
-    createStore(id, setupOrOptions, pinia)
+    pinia._scope.run(() => createStore(id, setupOrOptions, pinia))
   }
   return pinia._stores.get(id)
 }
@@ -93,6 +94,15 @@ function useStore() {
 
 The "store is a singleton" test checks this: two calls to `useCounter()` return
 the same object, and a change through one is visible in the other.
+
+### A gotcha: the store died with the component
+
+The `pinia._scope.run(...)` wrapper wasn't there at first. A store is created by the first
+component that asks for it, right inside its `setup`. And everything reactive created in
+`setup` is recorded in the component's scope and stopped on unmount (layer 3). So you
+opened the cart page, left it — and `total` froze at the old number for every other page.
+The state kept changing, but the `computed` was no longer listening. A store must outlive
+any component, so its effects are collected by a separate scope that belongs to Pinia.
 
 ## One creation path
 
@@ -182,5 +192,5 @@ The tests cover both styles, reactivity of state and getters, singleton
 behavior, `storeToRefs`, and the store working inside a component. The demo is a
 mini-shop: the "header" and the "catalog" are two independent components, but
 they share the cart through the store, without a single prop between them. One
-last layer remains — SSR: we'll learn to render the application to HTML on the
+last core layer remains — SSR: we'll learn to render the application to HTML on the
 server and "hydrate" it in the browser.

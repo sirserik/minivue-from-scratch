@@ -6,7 +6,7 @@ screen while the code loads and runs. Second, search crawlers often see an empty
 page. The fix is to draw the app ahead of time, on the server, and ship ready-made
 HTML. That is server-side rendering (SSR). And to make the shipped HTML come alive
 and become interactive, the client "wakes it up" — that is hydration. Both
-mechanisms are the topic of this final layer.
+mechanisms are the topic of this chapter, the last one in the framework's core.
 
 Code for this chapter: `packages/server-renderer/` (the server) and the `hydrate`
 function in `packages/runtime-core/renderer.js` (the client). Tests are in
@@ -33,6 +33,7 @@ function renderVNode(vnode, parentComponent) {
   if (typeof type === 'string') {
     return renderElement(vnode, parentComponent)
   }
+  if (type && type.__isTeleport) return '' // the client will mount its content
   if (typeof type === 'object' || typeof type === 'function') {
     // component: create an instance, run setup, serialize the subtree
     const { instance, subTree } = createSSRComponent(vnode, parentComponent)
@@ -40,7 +41,9 @@ function renderVNode(vnode, parentComponent) {
     if (instance.setupState && typeof instance.setupState.then === 'function') {
       throw new Error('async setup() is not supported by this renderToString')
     }
-    return renderVNode(subTree, instance)
+    const html = renderVNode(subTree, instance)
+    instance.scope.stop() // the snapshot is ready, watchers are no longer needed
+    return html
   }
   return ''
 }
@@ -55,6 +58,10 @@ nothing to re-render, it needs a single snapshot. And if `setup` returned a
 Promise (async `setup`), our synchronous renderer can't await it — instead of
 silently serializing `undefined` everywhere the state should be, it fails loudly
 with an explicit error.
+
+`instance.scope.stop()` at the end is about memory. A server runs for weeks and draws a page
+per request. If a component subscribed in `setup` to some module-level state with `watch`,
+that subscription would outlive the request, and in a day there'd be thousands of them.
 
 Three details matter for correct HTML. First, **event handlers aren't serialized**:
 `onClick` makes no sense in HTML, the handler will be attached on the client.
@@ -125,7 +132,9 @@ function hydrateNode(node, vnode, container) {
     // … tag mismatch check → warn and fall back to a client render of this subtree
     vnode.el = node                              // adopt the existing element
     for (const key in vnode.props) {
-      if (key !== 'key') hostPatchProp(node, key, null, vnode.props[key]) // attach events
+      if (key !== 'key' && key !== 'value') {
+        hostPatchProp(node, key, null, vnode.props[key]) // attach events
+      }
     }
     if (Array.isArray(vnode.children)) {
       let cur = node.firstChild
@@ -133,7 +142,9 @@ function hydrateNode(node, vnode, container) {
         const child = (vnode.children[i] = normalizeVNode(vnode.children[i]))
         cur = hydrateNode(cur, child, node)      // recurse into children
       }
+      // … server nodes the client knows nothing about are removed
     }
+    // … value goes after the children, then directive hooks, as in mountElement
     return hostNextSibling(node)
   }
   // component — adopted "on top of" the node, with a reactive effect set up
@@ -151,7 +162,8 @@ over the adopted nodes.
 And when the server DOM and the client vnode genuinely disagree — a different tag,
 different text — hydration doesn't crash: `handleHydrationMismatch` warns and falls
 back to a client-side render of that subtree, mounting the vnode fresh in place of
-the stale node (for text, it trusts the client and overwrites).
+the stale node (for text, it trusts the client and overwrites). The server skips a
+`Teleport`, so the client mounts its children itself, with nothing to adopt.
 
 The test "hydrate adopts the DOM, attaches events, and updates" checks all of this
 strictly: the server-side button node and the client-side one after hydration are
@@ -196,9 +208,11 @@ source to see the server markup, and click the buttons to confirm it came alive.
 
 ## Wrap-up
 
-We've gone through all seven layers and built a working analog of Vue from scratch:
+We've gone through the seven core layers and built a working analog of Vue from scratch:
 reactivity, a virtual DOM with fine-grained diffing, components, a template
 compiler, a router, a store, and SSR. None of these mechanisms should be a black box
 to you anymore — you wrote each one yourself. Now, when you open the real Vue, you'll
-see not magic but familiar ideas, just polished to production quality. And that was
-the goal all along: to understand how it works, from the inside.
+recognize familiar ideas polished to production quality.
+
+Five smaller chapters follow. On top of the finished core we'll build what makes writing
+apps comfortable: forms, directives, `KeepAlive`, `Teleport` and the rest.

@@ -297,15 +297,24 @@ function wrap(value) {
   return isObject(value) ? reactive(value) : value
 }
 
+// Collections store RAW objects, but what the user holds is usually the proxy:
+//   set.add(state); set.has(state)
+// So a key is looked up as given first, then by the raw object behind it.
+function storedKey(target, key) {
+  return target.has(key) ? key : toRaw(key)
+}
+
 const collectionInstrumentations = {
   // --- Map ---
   get(key) {
     const target = toRaw(this)
+    key = storedKey(target, key)
     track(target, key)
     return wrap(target.get(key))
   },
   set(key, value) {
     const target = toRaw(this)
+    key = storedKey(target, key)
     const had = target.has(key)
     const oldValue = target.get(key)
     target.set(key, toRaw(value))
@@ -331,11 +340,13 @@ const collectionInstrumentations = {
   // --- shared ---
   has(key) {
     const target = toRaw(this)
+    key = storedKey(target, key)
     track(target, key)
     return target.has(key)
   },
   delete(key) {
     const target = toRaw(this)
+    key = storedKey(target, key)
     const had = target.has(key)
     const result = target.delete(key)
     if (had) trigger(target, key, 'delete')
@@ -468,11 +479,14 @@ export function readonly(target) {
 }
 
 /**
- * Checks whether a value is a reactive proxy.
+ * Checks whether a value is a reactive proxy. A readonly view of a reactive
+ * object counts too: it cannot be written through, but the data behind it does
+ * change, so watch() must be able to follow it.
  * @param {*} value - The value to test.
  * @returns {boolean} True if the value was created by reactive/shallowReactive.
  */
 export function isReactive(value) {
+  if (isReadonly(value)) return isReactive(value[RAW])
   return !!(value && value[IS_REACTIVE])
 }
 

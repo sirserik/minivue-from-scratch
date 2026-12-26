@@ -9,7 +9,7 @@
 //  reads it during render.
 // ============================================================================
 
-import { reactive, inject, h } from '../runtime-core/index.js'
+import { reactive, markRaw, inject, h } from '../runtime-core/index.js'
 
 // A redirect chain longer than this means the guards redirect to each other
 // forever (e.g. an "always go to /login" guard that also fires ON /login).
@@ -21,6 +21,14 @@ const MAX_REDIRECTS = 10
 // invalid regex that throws at createRouter time.
 function escapeRegExp(string) {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// The browser keeps the address percent-encoded: after a reload '/о-нас' comes
+// back as '/%D0%BE-...'. We bring both routes and addresses to that form, so the
+// same page is recognized however its address got to us. Params, query and hash
+// are decoded back for the user.
+function encodeNonAscii(url) {
+  return url.replace(/[^\x21-\x7e]+/g, encodeURIComponent)
 }
 
 // ---------------------------------------------------------------------------
@@ -41,13 +49,15 @@ function compileRoute(record) {
         return '/([^/]+)' // dynamic segment — capture anything up to the next '/'
       }
       score++
-      return '/' + escapeRegExp(segment)
+      return '/' + escapeRegExp(encodeNonAscii(segment))
     })
     .join('')
   // '/?$' tolerates a trailing slash: '/about/' matches '/about' (non-strict
   // mode, like vue-router's default). The root path compiles to '^//?$'.
   const regex = new RegExp('^' + (pattern || '/') + '/?$')
-  return { ...record, regex, keys, score }
+  // markRaw: the record goes into the reactive currentRoute, and without the mark
+  // the component definition inside it would come out wrapped in a Proxy.
+  return markRaw({ ...record, regex, keys, score })
 }
 
 // decodeURIComponent throws a URIError on malformed input ('100%'). A bad URL
@@ -65,7 +75,8 @@ function safeDecode(value) {
 // last-wins for simplicity (vue-router collects them into an array).
 function parseQuery(search) {
   const query = {}
-  for (const pair of search.split('&')) {
+  // In a query string '+' means a space (that is how HTML forms encode it).
+  for (const pair of search.replace(/\+/g, ' ').split('&')) {
     if (!pair) continue
     const eq = pair.indexOf('=')
     const key = safeDecode(eq > -1 ? pair.slice(0, eq) : pair)
@@ -74,9 +85,11 @@ function parseQuery(search) {
   return query
 }
 
-// { a: '1' } → 'a=1', the inverse of parseQuery.
+// { a: '1' } → 'a=1', the inverse of parseQuery. Empty filters ({ q: undefined })
+// are left out instead of turning into 'q=undefined'.
 function stringifyQuery(query) {
   return Object.keys(query || {})
+    .filter((key) => query[key] != null)
     .map((key) => encodeURIComponent(key) + '=' + encodeURIComponent(query[key]))
     .join('&')
 }
@@ -89,7 +102,7 @@ function locationToFullPath(to) {
   const search = stringifyQuery(to.query)
   let hash = to.hash || ''
   if (hash && hash[0] !== '#') hash = '#' + hash
-  return (to.path || '/') + (search ? '?' + search : '') + hash
+  return (to.path || '') + (search ? '?' + search : '') + hash
 }
 
 /**
@@ -121,10 +134,15 @@ export function createRouter(options) {
 
   // Find the route record for a location and pull out its params/query/hash.
   function resolve(to) {
-    const fullPath = locationToFullPath(to)
+    let fullPath = encodeNonAscii(locationToFullPath(to))
+    // '?page=2', '#top' or { query } without a path — stay on the current page.
+    if (!fullPath.startsWith('/')) {
+      const isPathless = !fullPath || /^[?#]/.test(fullPath)
+      fullPath = (isPathless ? currentRoute.path : '/') + fullPath
+    }
     // Split off the hash first ('#' ends the matchable part), then the query.
     const hashIndex = fullPath.indexOf('#')
-    const hash = hashIndex > -1 ? fullPath.slice(hashIndex) : ''
+    const hash = hashIndex > -1 ? safeDecode(fullPath.slice(hashIndex)) : ''
     const beforeHash = hashIndex > -1 ? fullPath.slice(0, hashIndex) : fullPath
     const queryIndex = beforeHash.indexOf('?')
     const query = queryIndex > -1 ? parseQuery(beforeHash.slice(queryIndex + 1)) : {}
@@ -240,8 +258,16 @@ export function createRouter(options) {
     push: (to) => navigate(to, 'push'),
     replace: (to) => navigate(to, 'replace'),
     // Register a global navigation guard.
-    beforeEach: (guard) => guards.push(guard),
+    // Returns a function that removes the guard again.
+    beforeEach(guard) {
+      guards.push(guard)
+      return () => {
+        const i = guards.indexOf(guard)
+        if (i > -1) guards.splice(i, 1)
+      }
+    },
     resolve,
+    createHref: (path) => (history.createHref ? history.createHref(path) : path),
 
     // Plug into the app: app.use(router).
     install(app) {
@@ -320,6 +346,15 @@ const RouterView = {
  * @param {{ to: string | { path: string, query?: object, hash?: string } }} props
  *   the target to navigate to on click (string or location object).
  */
+// Ctrl/Cmd+click, the middle button, target="_blank": the user wants a new tab.
+// That is the browser's job, we only take over an ordinary left click.
+function isPlainClick(e) {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false
+  if (e.button) return false // 0 or absent — the left button
+  const target = e.currentTarget && e.currentTarget.getAttribute?.('target')
+  return !target || target === '_self'
+}
+
 const RouterLink = {
   name: 'RouterLink',
   props: ['to'],
@@ -345,9 +380,10 @@ const RouterLink = {
       return h(
         'a',
         {
-          href: target.fullPath,
+          href: router.createHref(target.fullPath),
           class: classes.length ? classes.join(' ') : undefined,
           onClick: (e) => {
+            if (e && !isPlainClick(e)) return
             // Cancel the browser's default navigation and navigate ourselves.
             if (e && e.preventDefault) e.preventDefault()
             router.push(props.to)

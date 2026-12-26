@@ -8,7 +8,9 @@ classoption:
   - oneside
   - 11pt
   - openany
+papersize: a4
 geometry:
+  - a4paper
   - margin=2.3cm
   - top=2.5cm
   - bottom=2.5cm
@@ -38,6 +40,8 @@ header-includes: |
   \definecolor{quotecol}{HTML}{4A4A4A}
   \usepackage{microtype}
   \raggedbottom
+  \usepackage{fvextra}
+  \AtBeginDocument{\fvset{breaklines=true}\setlength{\emergencystretch}{10em}}
   \clubpenalty=10000
   \widowpenalty=10000
   \renewcommand\chaptermark[1]{\markboth{#1}{}}

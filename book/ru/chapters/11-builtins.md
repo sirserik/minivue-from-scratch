@@ -88,7 +88,7 @@ off-screen хранилище, не трогая инстанс, — и зовё
 if (vnode.__shouldKeepAlive && owner && !owner.__keepAliveTearingDown) {
   move(instance.subTree, keepAliveStorage(), null) // спрятали
   instance.isDeactivated = true
-  invokeHooks(instance.da, instance, 'deactivated hook') // onDeactivated
+  invokeKeepAliveHooks(instance, 'da', 'deactivated hook') // onDeactivated
   return
 }
 ```
@@ -105,7 +105,7 @@ function activateComponent(vnode, container, anchor) {
   updateComponent(instance.vnode, vnode)
   vnode.el = instance.subTree.el
   instance.isDeactivated = false
-  invokeHooks(instance.a, instance, 'activated hook') // onActivated
+  invokeKeepAliveHooks(instance, 'a', 'activated hook') // onActivated
 }
 ```
 
@@ -113,6 +113,11 @@ function activateComponent(vnode, container, anchor) {
 на месте. Тест «состояние сохраняется при переключении» доказывает это: счётчик,
 увеличенный на вкладке A, после ухода на B и возврата остаётся прежним, а не
 сбрасывается.
+
+`invokeKeepAliveHooks` зовёт хуки не только у самой вкладки, но и у всех компонентов
+внутри неё: графику в глубине спрятанной вкладки тоже надо остановить свой таймер.
+`onActivated` срабатывает и при самом первом появлении. Поэтому таймер можно запускать в
+`onActivated`, останавливать в `onDeactivated` и не дублировать код в `onMounted`.
 
 Метка `__keepAliveOwner` важна в самом конце. Когда сам `KeepAlive` размонтируется
 по-настоящему, `unmountComponent` помечает его как сворачивающийся: детей больше не
@@ -145,7 +150,7 @@ const Chart = defineAsyncComponent(() => import('./Chart.js'))
 перерисовывается уже с настоящим компонентом:
 
 ```js
-setup() {
+setup(props, { attrs, slots }) {
   const instance = getCurrentInstance()
   const loaded = ref(false)
   const error = ref(null)
@@ -159,7 +164,9 @@ setup() {
     })
 
   return () => {
-    if (loaded.value && resolvedComponent) return h(resolvedComponent)
+    if (loaded.value && resolvedComponent) {
+      return h(resolvedComponent, { ...attrs }, { ...slots })
+    }
     if (error.value) {
       return options.errorComponent ? h(options.errorComponent) : h('span', 'Loading failed')
     }
@@ -173,7 +180,8 @@ setup() {
 асинхронных компонентов в списке дают один запрос, а не десять (проваленная загрузка
 очищает слот и разрешает повтор); а проверки `isUnmounted` не дают обёртке, снятой до
 прихода чанка, переключить состояние и смонтировать опоздавший компонент в уже
-исчезнувший контейнер. Тесты проверяют оба исхода: успешную загрузку и ошибку (тогда
+исчезнувший контейнер. Props и слоты обёртка передаёт настоящему компоненту сама, а
+`inheritAttrs: false` не даёт им осесть на заглушке «Loading…». Тесты проверяют оба исхода: успешную загрузку и ошибку (тогда
 показывается `errorComponent`).
 
 ## Что мы упростили

@@ -32,6 +32,7 @@ export function watchEffect(fn, options = {}) {
     runCleanup()
     effect.run()
   }
+  job.onError = createErrorReporter() // where to report an error, see layer 1
   const scheduler = options.flush === 'sync' ? job : () => queueWatchJob(job)
   const effect = new ReactiveEffect(() => fn(onCleanup), scheduler)
   effect.onStop = runCleanup
@@ -73,7 +74,7 @@ export function readonly(target) {
 
 There's nothing to track here — the value never changes through this proxy, so the
 getter (the same `createGetter` from layer 1, with the `isReadonly` flag on) skips
-`track`; nested objects come out wrapped in `readonly` too. One honest
+`track`; nested objects come out wrapped in `readonly` too. One
 simplification: a Map or Set passed to `readonly` falls through to the shared
 collection handlers and gets no read-only view — writes to it are not blocked (Vue
 has such views; we keep the layer small).
@@ -90,6 +91,9 @@ point wrapping every level. The "shallow" versions react only to the top level:
   field inside. If you did change a field and want to notify subscribers manually —
   there's `triggerRef(ref)`.
 
+`shallowReactive` also works inside the framework itself: component `props` are made of it
+(layer 3).
+
 The test "shallowRef reacts to replacement but not to mutation" shows the difference:
 `s.value.count = 5` doesn't wake the effect, while `s.value = { count: 10 }` does.
 
@@ -105,7 +109,8 @@ const state = reactive({ map }) // state.map stays a plain object
 ```
 
 The implementation is an invisible `Symbol` marker on the object that `reactive`
-checks before wrapping anything nested: see the marker, return it as is.
+checks before wrapping anything nested: see the marker, return it as is. A deep `watch`
+walks around a marked object too: it has no business inside somebody else's map.
 
 ## Wrap-up
 
